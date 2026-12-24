@@ -2272,11 +2272,19 @@ unsafe fn trigger_speak_press(hwnd: HWND) {
     }
 }
 
+/// 只设置单个窗口的分层透明度，不改变主卡片的全局 `OPACITY_PERCENT`。
+/// 对话框专用：保证打开/保存对话框不会影响主卡片的边框绘制状态。
+unsafe fn set_window_opacity(hwnd: HWND, percent: i64) {
+    let clamped = percent.clamp(OPACITY_MIN, 100);
+    let alpha = (clamped * 255 / 100) as u8;
+    SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+}
+
+/// 主卡片透明度：同时写入全局 `OPACITY_PERCENT`（供绘制边缘提亮判断）与分层窗口属性。
 unsafe fn apply_opacity(hwnd: HWND, percent: i64) {
     let clamped = percent.clamp(OPACITY_MIN, 100);
     OPACITY_PERCENT.store(clamped as isize, Ordering::SeqCst);
-    let alpha = (clamped * 255 / 100) as u8;
-    SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+    set_window_opacity(hwnd, clamped);
 }
 
 /// 把透明度同步到当前打开的所有对话框。
@@ -2289,8 +2297,34 @@ unsafe fn apply_opacity_to_dialogs(_percent: i64) {
         LOOKUP_HWND.load(Ordering::SeqCst),
     ] {
         if hwnd != 0 {
-            apply_opacity(hwnd as HWND, 100);
+            set_window_opacity(hwnd as HWND, 100);
         }
+    }
+}
+
+/// 持久化透明度：缺省或非法值回退为不透明，并钳制到 [OPACITY_MIN, 100]。
+fn opacity_from_setting(value: Option<&str>) -> i64 {
+    value
+        .and_then(|text| text.parse::<i64>().ok())
+        .unwrap_or(100)
+        .clamp(OPACITY_MIN, 100)
+}
+
+/// 设置窗口关闭时（保存或取消）把主卡片透明度恢复为数据库中的已保存值：
+/// 预览只作用于主卡片，取消预览不能留下未保存的透明度（设置等四个对话框恒为 100%）。
+unsafe fn restore_card_opacity_from_store() {
+    let saved = {
+        let ui = UI.lock().unwrap();
+        let raw = ui
+            .store
+            .as_ref()
+            .and_then(|store| store.setting("opacity").ok().flatten());
+        opacity_from_setting(raw.as_deref())
+    };
+    let card = CARD_HWND.load(Ordering::SeqCst);
+    if card != 0 {
+        apply_opacity(card as HWND, saved);
+        InvalidateRect(card as HWND, null(), 1);
     }
 }
 
@@ -3600,8 +3634,12 @@ unsafe fn settings_click(hwnd: HWND, x: i32, y: i32) {
                     chosen = Some(view.opacity);
                 }
                 if let Some(opacity) = chosen {
-                    // 立即预览；保存时再统一同步卡片与其它已开的对话框。
-                    apply_opacity(hwnd, opacity);
+                    // 预览只作用于主卡片；设置窗口与其他对话框按规范恒为不透明（100%）。
+                    let card = CARD_HWND.load(Ordering::SeqCst);
+                    if card != 0 {
+                        apply_opacity(card as HWND, opacity);
+                    }
+                    set_window_opacity(hwnd, 100);
                 }
                 InvalidateRect(hwnd, null(), 1);
                 return;
@@ -3773,6 +3811,8 @@ unsafe extern "system" fn settings_proc(
         }
         WM_DESTROY => {
             SETTINGS_HWND.store(0, Ordering::SeqCst);
+            // 关闭窗口时（保存或取消）按数据库已保存值恢复主卡片透明度，丢弃未保存预览。
+            restore_card_opacity_from_store();
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -4141,7 +4181,7 @@ unsafe fn open_lookup() {
     set_round(dlg);
     LOOKUP_HWND.store(dlg as isize, Ordering::SeqCst);
     // 四个对话框统一不透明，避免主卡片透明度影响阅读
-    apply_opacity(dlg, 100);
+    set_window_opacity(dlg, 100);
     apply_dialog_metrics(dlg, 380, 300);
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
@@ -4520,7 +4560,7 @@ unsafe fn open_stats() {
     set_round(dlg);
     STATS_HWND.store(dlg as isize, Ordering::SeqCst);
     // 四个对话框统一不透明，避免主卡片透明度影响阅读
-    apply_opacity(dlg, 100);
+    set_window_opacity(dlg, 100);
     let (width, height) = stats_dialog_size();
     apply_dialog_metrics(dlg, width, height);
     ShowWindow(dlg, SW_SHOW);
@@ -5209,7 +5249,7 @@ unsafe fn open_restore() {
     set_round(dlg);
     RESTORE_HWND.store(dlg as isize, Ordering::SeqCst);
     // 四个对话框统一不透明，避免主卡片透明度影响阅读
-    apply_opacity(dlg, 100);
+    set_window_opacity(dlg, 100);
     let (width, height) = restore_dialog_size();
     apply_dialog_metrics(dlg, width, height);
     ShowWindow(dlg, SW_SHOW);
@@ -5300,7 +5340,7 @@ unsafe fn open_settings() {
     set_round(dlg);
     SETTINGS_HWND.store(dlg as isize, Ordering::SeqCst);
     // 四个对话框统一不透明，避免主卡片透明度影响阅读
-    apply_opacity(dlg, 100);
+    set_window_opacity(dlg, 100);
     let (width, height) = settings_dialog_size();
     apply_dialog_metrics(dlg, width, height);
     ShowWindow(dlg, SW_SHOW);
@@ -5848,11 +5888,11 @@ mod tests {
         anim_now_ms, clipboard_text_from_units, ellipsis_alpha, expand_frame_geometry,
         expanded_height_limit, filter_concise_lines, fit_footer_into_height, footer_button_rects,
         footer_top_for_window, inline_speaker_rect, invalidate_session_queue, now_secs,
-        parse_translation_lines, reconcile_session_queue, replace_database_from, reveal_offset,
-        reveal_progress, should_reselect_anchor, shown_phonetic_text, spring_step, today_days,
-        topbar_icon_rects, translation_row_alpha, valid_audio, word_tier, Ui,
-        CARD_COLLAPSED_BASE_H, CARD_COLLAPSED_LINES_MAX, CARD_ROW_H, CARD_TOP_PAD, CARD_WIDTH,
-        CLIPBOARD_MAX_UNITS, RECT,
+        opacity_from_setting, parse_translation_lines, reconcile_session_queue,
+        replace_database_from, reveal_offset, reveal_progress, should_reselect_anchor,
+        shown_phonetic_text, spring_step, today_days, topbar_icon_rects, translation_row_alpha,
+        valid_audio, word_tier, Ui, CARD_COLLAPSED_BASE_H, CARD_COLLAPSED_LINES_MAX, CARD_ROW_H,
+        CARD_TOP_PAD, CARD_WIDTH, CLIPBOARD_MAX_UNITS, RECT,
     };
     use std::collections::VecDeque;
 
@@ -6420,5 +6460,16 @@ mod tests {
         let second = anim_now_ms();
         assert!(first >= 0);
         assert!(second >= first);
+    }
+
+    #[test]
+    fn opacity_setting_defaults_and_clamps() {
+        // 透明度预览取消/关闭时按持久化值恢复主卡片：非法或缺失回退 100，下限 70
+        assert_eq!(opacity_from_setting(None), 100);
+        assert_eq!(opacity_from_setting(Some("not-a-number")), 100);
+        assert_eq!(opacity_from_setting(Some("70")), 70);
+        assert_eq!(opacity_from_setting(Some("85")), 85);
+        assert_eq!(opacity_from_setting(Some("40")), 70);
+        assert_eq!(opacity_from_setting(Some("120")), 100);
     }
 }
