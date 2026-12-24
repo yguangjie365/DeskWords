@@ -2687,7 +2687,7 @@ unsafe fn paint(hwnd: HWND) {
             hdc,
             small,
             top_color,
-            &format!("新词 {done} / {limit}"),
+            &format!("进度 {done} / {limit}"),
             RECT {
                 left: pad,
                 top: 28,
