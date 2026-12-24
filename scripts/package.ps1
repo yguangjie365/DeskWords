@@ -38,7 +38,7 @@ try {
         cargo build --release -p deskwords-app
     }
     Invoke-Step "check PE subsystem" {
-        & $python scripts\check_pe.py target\release\deskwords-app.exe
+        & $python scripts\check_pe.py target\release\DeskWords.exe
     }
     Invoke-Step "verify content db" {
         # 打包阶段只验证随包分发的种子库；运行库由应用首次启动生成，不能依赖开发机残留
@@ -51,14 +51,14 @@ try {
     }
     New-Item -ItemType Directory -Path (Join-Path $out "data") | Out-Null
 
-    Copy-Item "target\release\deskwords-app.exe" (Join-Path $out "deskwords-app.exe")
+    Copy-Item "target\release\DeskWords.exe" (Join-Path $out "DeskWords.exe")
     Copy-Item "dist\deskwords.db" (Join-Path $out "data\deskwords.db")
     Copy-Item "THIRD_PARTY_NOTICES.md" $out
 
     $readme = @"
 DeskWords 便携版 v$Version
 
-1. 解压后保持目录结构，双击 deskwords-app.exe。
+1. 解压后保持目录结构，双击 DeskWords.exe。
 2. 学习数据保存在 data\deskwords.db，备份在 data\backups。
 3. 迁移或备份时复制整个文件夹；不要单独替换 data\deskwords.db。
 4. 例句来自 Tatoeba（CC BY 2.0 FR），词库来自 ECDICT（MIT），详见 THIRD_PARTY_NOTICES.md。

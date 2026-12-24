@@ -46,7 +46,7 @@ Windows 11 桌面常驻背单词卡片。Rust + Win32 GDI 自绘，绿色便携�
 ```powershell
 cargo build --release --workspace
 powershell -ExecutionPolicy Bypass -File .\scripts\verify.ps1
-.\target\release\deskwords-app.exe
+.\target\release\DeskWords.exe
 ```
 
 `verify.ps1` 依次执行 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 release 构建。release 通过 `.cargo/config.toml` 静态链接 CRT，便携版不依赖 VC++ 运行库；`scripts/check_pe.py` 同时校验 GUI 子系统与“仅导入 Windows 系统 DLL”。

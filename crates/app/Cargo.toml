@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 description = "DeskWords 的 Windows 桌面外壳"
 
+# 产物进程名：构建为 DeskWords.exe（包名仍保留 deskwords-app，`cargo -p deskwords-app` 不变）
+[[bin]]
+name = "DeskWords"
+path = "src/main.rs"
+
 [dependencies]
 deskwords-core = { path = "../core" }
 deskwords-store = { path = "../store" }

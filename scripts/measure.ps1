@@ -3,7 +3,7 @@
 # 会在临时目录复制一份干净的便携版（不含备份与旧日志）后启动，避免污染现有数据。
 
 param(
-    [string]$Exe = "dist\DeskWords-portable\deskwords-app.exe",
+    [string]$Exe = "dist\DeskWords-portable\DeskWords.exe",
     [int]$Seconds = 10
 )
 
@@ -17,10 +17,10 @@ if (-not (Test-Path $seed)) {
 
 $tmp = Join-Path $env:TEMP ("DeskWords-measure-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path (Join-Path $tmp "data") -Force | Out-Null
-Copy-Item $exePath (Join-Path $tmp "deskwords-app.exe")
+Copy-Item $exePath (Join-Path $tmp "DeskWords.exe")
 Copy-Item $seed (Join-Path $tmp "data\deskwords.db")
 
-$app = Join-Path $tmp "deskwords-app.exe"
+$app = Join-Path $tmp "DeskWords.exe"
 $log = Join-Path $tmp "app.log"
 $startupMs = $null
 $proc = $null
