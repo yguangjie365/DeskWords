@@ -2812,9 +2812,9 @@ unsafe fn paint(hwnd: HWND) {
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
         }
-        // 领域释义（[计]/[医]/[法]）降级为弱化色与较小字号，避免与核心释义同权
+        // 领域释义（[计]/[医]/[法]）仅用弱化色区分，字号与常规释义保持一致
         let base_color = if domain_gloss { C_LABEL } else { C_PAPER };
-        let row_font = if domain_gloss { zh } else { trans };
+        let row_font = trans;
         draw_text_clipped(
             hdc,
             row_font,
