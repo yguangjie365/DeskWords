@@ -41,7 +41,8 @@ try {
         & $python scripts\check_pe.py target\release\deskwords-app.exe
     }
     Invoke-Step "verify content db" {
-        & $python scripts\verify_content_db.py --seed dist\deskwords.db
+        # 打包阶段只验证随包分发的种子库；运行库由应用首次启动生成，不能依赖开发机残留
+        & $python scripts\verify_content_db.py --seed dist\deskwords.db --skip-runtime
     }
 
     $out = Join-Path $root "dist\DeskWords-portable"

@@ -5,7 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(non_snake_case)]
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::Write;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
@@ -27,14 +27,14 @@ use windows_sys::Win32::Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, FrameRect,
-    GetDC, GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W, InvalidateRect,
-    MonitorFromPoint, MonitorFromWindow, Polygon, Polyline, ReleaseDC, RoundRect, SelectObject,
-    SetBkMode, SetBrushOrgEx, SetMapMode, SetStretchBltMode, SetTextColor, SetViewportExtEx,
-    SetWindowExtEx, StretchBlt, UpdateWindow, ANTIALIASED_QUALITY, DEFAULT_CHARSET, DT_BOTTOM,
-    DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP,
-    DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, HALFTONE, HDC, HFONT, HGDIOBJ, MM_ANISOTROPIC, MM_TEXT,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_BRUSH, NULL_PEN, PAINTSTRUCT, PS_SOLID, SRCCOPY,
-    TRANSPARENT,
+    GetDC, GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W, IntersectClipRect,
+    InvalidateRect, MonitorFromPoint, MonitorFromWindow, Polygon, Polyline, ReleaseDC, RestoreDC,
+    RoundRect, SaveDC, SelectObject, SetBkMode, SetBrushOrgEx, SetMapMode, SetStretchBltMode,
+    SetTextColor, SetViewportExtEx, SetWindowExtEx, StretchBlt, UpdateWindow, ANTIALIASED_QUALITY,
+    DEFAULT_CHARSET, DT_BOTTOM, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, HALFTONE, HDC, HFONT,
+    HGDIOBJ, MM_ANISOTROPIC, MM_TEXT, MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_BRUSH, NULL_PEN,
+    PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::Media::Multimedia::mciSendStringW;
 use windows_sys::Win32::Networking::WinHttp::{
@@ -782,6 +782,30 @@ fn backup_file_valid(path: &std::path::Path) -> bool {
     path.is_file() && matches!(verify_database_file(path), Ok(true))
 }
 
+/// 用候选库文件替换正式数据库（DW-001 回滚路径）：
+/// 复制到唯一临时文件 → 校验 → 同目录原子改名 → 复验目标。
+///
+/// 用复制而不是移动候选文件，保证 pre-restore 快照不会被一次回滚消耗掉。
+fn replace_database_from(
+    database: &std::path::Path,
+    candidate: &std::path::Path,
+    staging: &std::path::Path,
+) -> bool {
+    if std::fs::copy(candidate, staging).is_err() {
+        let _ = std::fs::remove_file(staging);
+        return false;
+    }
+    if !backup_file_valid(staging) {
+        let _ = std::fs::remove_file(staging);
+        return false;
+    }
+    if std::fs::rename(staging, database).is_err() {
+        let _ = std::fs::remove_file(staging);
+        return false;
+    }
+    backup_file_valid(database)
+}
+
 /// 把当前数据库复制到 data\backups。保留最近 7 份自动备份，手动导出不受影响。
 ///
 /// 先复制到 `.part` 临时文件并校验，成功后才原子改名为 `.db`（DW-009）。
@@ -914,6 +938,11 @@ fn expanded_height_limit(work_height_px: i32, scale: i32) -> i32 {
     (lpx_at(scale, work_height_px.max(1)) - 24).max(1)
 }
 
+/// 把作答区收进窗口可视高度：保证 `footer_y + 48 + 底部留白 <= height`（DW-010 复审）。
+fn fit_footer_into_height(height: i32, footer_y: i32) -> i32 {
+    footer_y.min(height - 48 - CARD_TOP_PAD).max(0)
+}
+
 unsafe fn card_work_area() -> RECT {
     let hwnd = CARD_HWND.load(Ordering::SeqCst);
     if hwnd != 0 {
@@ -1008,9 +1037,11 @@ unsafe fn compute_layout(card: Option<&WordCard>, details: &CardDetails) -> Card
         }
         expanded_visible -= 1;
     }
-    // 最小布局仍高于工作区时也不允许越界：高度钳制在可用高度内（DW-010）。
+    // 最小布局仍高于工作区时也不允许越界：高度钳制在可用高度内，
+    // 同时把作答区上移收进可视范围（DW-010 复审）。
     if height > max_expanded_h {
         height = max_expanded_h;
+        footer_y = fit_footer_into_height(height, footer_y);
     }
 
     DeleteDC(dc);
@@ -1038,12 +1069,51 @@ unsafe fn compute_layout(card: Option<&WordCard>, details: &CardDetails) -> Card
     }
 }
 
-/// 词书选择、每日额度变更或数据库恢复后，当日会话必须按新状态重建（DW-004）。
+/// 数据库恢复后整体换了一份数据，当日会话必须全部失效重建（DW-004）。
 fn invalidate_session_queue(ui: &mut Ui) {
     ui.queue.clear();
     ui.reinforced.clear();
     ui.last_answer = None;
     ui.queue_day = i64::MIN;
+}
+
+/// 设置变更（词书 / 每日额度）后的当日队列对账（DW-004 复审）。
+///
+/// 与数据库恢复不同：设置变化只影响“哪些新词允许进入今日队列”，
+/// 已作答、当日回炉（不认识 / 模糊）的卡片必须保留原有排位与单日巩固记录，
+/// 否则会在重建后提前重新出现或重复触发巩固。因此按新设置重新查询当日集合，
+/// 以原队列顺序过滤后，再把新允许的词补到队尾。
+fn reconcile_session_queue(ui: &mut Ui) {
+    let today = today_days();
+    let fresh: VecDeque<i64> = ui
+        .store
+        .as_ref()
+        .and_then(|store| store.session_words(today).ok())
+        .map(VecDeque::from)
+        .unwrap_or_default();
+    if ui.queue_day != today {
+        // 跨天：按新设置整体重建
+        ui.reinforced.clear();
+        ui.last_answer = None;
+        ui.queue = fresh;
+        ui.queue_day = today;
+        return;
+    }
+    let allowed: HashSet<i64> = fresh.iter().copied().collect();
+    let mut rebuilt: VecDeque<i64> = ui
+        .queue
+        .iter()
+        .copied()
+        .filter(|id| allowed.contains(id))
+        .collect();
+    let mut seen: HashSet<i64> = rebuilt.iter().copied().collect();
+    for id in fresh {
+        if seen.insert(id) {
+            rebuilt.push_back(id);
+        }
+    }
+    ui.reinforced.retain(|id| rebuilt.contains(id));
+    ui.queue = rebuilt;
 }
 
 fn refresh(ui: &mut Ui) {
@@ -2559,6 +2629,15 @@ unsafe fn paint(hwnd: HWND) {
     }
 
     if sect > 0.02 {
+        // 窗口高度受工作区限制时，内容区裁剪到作答区上方，避免正文与按钮重叠（DW-010 复审）。
+        let saved_dc = SaveDC(hdc);
+        IntersectClipRect(
+            hdc,
+            0,
+            0,
+            rc.right,
+            layout.footer_y.saturating_sub(4).max(0),
+        );
         let line = blend(C_BG, edge_line, sect);
         let paper = blend(C_BG, C_PAPER, sect);
         let muted = blend(C_BG, C_MUTED, sect);
@@ -2726,6 +2805,9 @@ unsafe fn paint(hwnd: HWND) {
         }
 
         draw_rule(hdc, pad, content_right, layout.rule4, line);
+        if saved_dc != 0 {
+            RestoreDC(hdc, saved_dc);
+        }
     }
 
     if sect > 0.02 {
@@ -3408,8 +3490,8 @@ unsafe fn settings_save(hwnd: HWND) {
             .map(|store| store.save_settings(&update).map_err(|err| err.to_string()));
         match outcome {
             Some(Ok(())) => {
-                // 词书/每日额度可能已变，当日队列必须按新设置重建（DW-004，决策 3）。
-                invalidate_session_queue(&mut ui);
+                // 词书/每日额度可能已变：按新设置对账当日队列，保留已有卡片排位与巩固记录（DW-004）。
+                reconcile_session_queue(&mut ui);
                 refresh(&mut ui);
                 true
             }
@@ -4431,13 +4513,20 @@ unsafe fn restore_backup(file_name: &str) -> bool {
     if !reopened {
         log("[restore] reopened database invalid, rolling back");
         ui.store = None; // 先释放新连接，才能替换文件
-        let rolled_back = std::fs::rename(&snapshot, &database).is_ok()
-            || std::fs::copy(&snapshot, &database).is_ok();
+        let rollback_staging = dir.join(format!("deskwords.db.rollback-{}", std::process::id()));
+        // 用快照副本回滚并复验；只有文件替换、重新打开与完整性检查全部成功，
+        // 才允许提示“已回滚到恢复前数据”。原始 pre-restore 快照保留不动（DW-001 复审）。
+        let files_ok = replace_database_from(&database, &snapshot, &rollback_staging);
         ui.store = open_store();
+        let rollback_ok = files_ok
+            && ui
+                .store
+                .as_ref()
+                .is_some_and(|store| store.integrity_check().unwrap_or(false));
         refresh(&mut ui);
         drop(ui);
         refresh_card_window();
-        if rolled_back {
+        if rollback_ok {
             set_restore_error("恢复后的数据库无法打开，已回滚到恢复前数据");
         } else {
             set_restore_error("恢复失败且回滚未成功，请从 backups 目录手动恢复 pre-restore 备份");
@@ -5564,9 +5653,10 @@ fn main() {
 mod tests {
     use super::{
         clipboard_text_from_units, expanded_height_limit, filter_concise_lines,
-        footer_button_rects, inline_speaker_rect, invalidate_session_queue,
-        parse_translation_lines, shown_phonetic_text, topbar_icon_rects, valid_audio, word_tier,
-        Ui, CARD_COLLAPSED_BASE_H, CARD_COLLAPSED_LINES_MAX, CARD_ROW_H, CARD_WIDTH,
+        fit_footer_into_height, footer_button_rects, inline_speaker_rect, invalidate_session_queue,
+        now_secs, parse_translation_lines, reconcile_session_queue, replace_database_from,
+        shown_phonetic_text, today_days, topbar_icon_rects, valid_audio, word_tier, Ui,
+        CARD_COLLAPSED_BASE_H, CARD_COLLAPSED_LINES_MAX, CARD_ROW_H, CARD_TOP_PAD, CARD_WIDTH,
         CLIPBOARD_MAX_UNITS,
     };
     use std::collections::VecDeque;
@@ -5720,5 +5810,158 @@ mod tests {
         assert!(ui.reinforced.is_empty());
         assert!(ui.last_answer.is_none());
         assert_ne!(ui.queue_day, old_day);
+    }
+
+    fn empty_ui_with(store: deskwords_store::Store, queue: Vec<i64>, queue_day: i64) -> Ui {
+        Ui {
+            store: Some(store),
+            card: None,
+            details: None,
+            layout: None,
+            due: 0,
+            daily_done: 0,
+            daily_limit: 20,
+            streak: 0,
+            last_answer: None,
+            queue: VecDeque::from(queue),
+            reinforced: Vec::new(),
+            queue_day,
+        }
+    }
+
+    #[test]
+    fn footer_stays_inside_clamped_window_height() {
+        // DW-010 复审：小工作区下作答区必须仍在窗口内
+        assert_eq!(fit_footer_into_height(456, 544), 456 - 48 - CARD_TOP_PAD);
+        assert!(fit_footer_into_height(456, 544) + 48 <= 456);
+        // 空间充足时不动原排位
+        assert_eq!(fit_footer_into_height(768, 620), 620);
+        // 极端高度不产生负坐标
+        assert_eq!(fit_footer_into_height(60, 544), 0);
+    }
+
+    #[test]
+    fn reconcile_keeps_fuzzy_repeat_position_and_reinforcement() {
+        // DW-004 复审：设置变更不得让当日回炉卡提前，也不得重置单日巩固次数
+        use deskwords_core::Grade;
+        let mut store = deskwords_store::Store::open_in_memory().unwrap();
+        store
+            .seed(&[
+                ("a", "", ""),
+                ("b", "", ""),
+                ("c", "", ""),
+                ("d", "", ""),
+                ("e", "", ""),
+                ("f", "", ""),
+                ("g", "", ""),
+            ])
+            .unwrap();
+        let today = today_days();
+        let ids: Vec<i64> = (1..=7).collect();
+        // 第 1 张卡按“模糊”作答：due_day 回到今天，并已进入当日会话队列尾部
+        store
+            .answer(ids[0], Grade::Fuzzy, today, now_secs())
+            .unwrap();
+        let mut queue: VecDeque<i64> = ids.iter().copied().skip(1).collect();
+        queue.push_back(ids[0]);
+        let mut ui = empty_ui_with(store, queue.into_iter().collect(), today);
+        ui.reinforced = vec![ids[0]];
+
+        // 设置变更：每日新词额度 20 → 5
+        ui.store.as_mut().unwrap().set_daily_new_limit(5).unwrap();
+        reconcile_session_queue(&mut ui);
+
+        // 已作答卡保持队尾重复位次，没有跳到队首
+        assert_eq!(ui.queue.front(), Some(&ids[1]));
+        assert_eq!(ui.queue.back(), Some(&ids[0]));
+        // 单日巩固记录保留，不会再次触发“模糊”巩固
+        assert_eq!(ui.reinforced, vec![ids[0]]);
+        // 新额度生效：今日已开始 1 个新词，剩余 4 个新词 + 1 张回炉卡
+        assert_eq!(ui.queue.len(), 5);
+        assert_eq!(
+            ui.queue.iter().copied().collect::<Vec<_>>(),
+            vec![2, 3, 4, 5, 1]
+        );
+    }
+
+    #[test]
+    fn reconcile_drops_new_words_disabled_by_books_or_limit() {
+        // DW-004 复审：尚未开始的新词按新设置剔除，已有排位不被打乱
+        let mut store = deskwords_store::Store::open_in_memory().unwrap();
+        let entries: Vec<deskwords_store::ImportEntry> = ["cet4", "cet6"]
+            .iter()
+            .map(|book| deskwords_store::ImportEntry {
+                spelling: format!("word-{book}"),
+                phonetic: String::new(),
+                translation: "释义".to_string(),
+                definition: String::new(),
+                books: vec![(book.to_string(), (*book).to_string())],
+            })
+            .collect();
+        store.import_entries(&entries).unwrap();
+        let today = today_days();
+        let all_ids: Vec<i64> = store.session_words(today).unwrap();
+        assert_eq!(all_ids.len(), 2);
+
+        let mut ui = empty_ui_with(store, all_ids.clone(), today);
+        // 只保留 cet6：队列里 cet4 的新词应被剔除，cet6 保留
+        let cet6 = ui
+            .store
+            .as_mut()
+            .unwrap()
+            .find_word("word-cet6")
+            .unwrap()
+            .unwrap()
+            .id;
+        ui.store
+            .as_mut()
+            .unwrap()
+            .set_enabled_books(&["cet6".to_string()])
+            .unwrap();
+        reconcile_session_queue(&mut ui);
+        assert_eq!(ui.queue.iter().copied().collect::<Vec<_>>(), vec![cet6]);
+    }
+
+    #[test]
+    fn database_replacement_rejects_corrupt_candidate_and_keeps_target() {
+        // DW-001 复审：回滚/替换必须校验候选文件，损坏时不碰原库
+        fn temp(tag: &str) -> std::path::PathBuf {
+            std::env::temp_dir().join(format!("deskwords-app-{tag}-{}.db", std::process::id()))
+        }
+        let target = temp("target");
+        let good = temp("good");
+        let corrupt = temp("corrupt");
+        let staging = temp("staging");
+        for path in [&target, &good, &corrupt, &staging] {
+            let _ = std::fs::remove_file(path);
+        }
+        {
+            let mut store = deskwords_store::Store::open(&target).unwrap();
+            store.seed(&[("alpha", "", "")]).unwrap();
+        }
+        {
+            let mut store = deskwords_store::Store::open(&good).unwrap();
+            store.seed(&[("beta", "", "")]).unwrap();
+        }
+        std::fs::write(&corrupt, b"not a database").unwrap();
+
+        assert!(!replace_database_from(&target, &corrupt, &staging));
+        {
+            let store = deskwords_store::Store::open(&target).unwrap();
+            assert!(store.find_word("alpha").unwrap().is_some());
+            assert!(store.find_word("beta").unwrap().is_none());
+        }
+
+        assert!(replace_database_from(&target, &good, &staging));
+        {
+            let store = deskwords_store::Store::open(&target).unwrap();
+            assert!(store.find_word("beta").unwrap().is_some());
+        }
+        // 候选文件是复制而不是移动：回滚来源快照仍需存在
+        assert!(good.is_file());
+
+        for path in [&target, &good, &corrupt, &staging] {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }

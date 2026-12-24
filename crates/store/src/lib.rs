@@ -136,7 +136,19 @@ fn integrity_ok(conn: &Connection) -> rusqlite::Result<bool> {
             return Ok(false);
         }
     }
-    Ok(count > 0)
+    if count == 0 {
+        return Ok(false);
+    }
+    // integrity_check 不检查外键；必须单独执行 foreign_key_check（DW-001 复审）。
+    let mut fk = conn.prepare("PRAGMA foreign_key_check")?;
+    let mut violations = fk.query([])?;
+    Ok(violations.next()?.is_none())
+}
+
+/// 只接受不高于当前 schema 版本的数据库；高于当前版本说明来自更新版本，拒绝恢复。
+fn version_supported(conn: &Connection) -> rusqlite::Result<bool> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    Ok(version <= SCHEMA_VERSION)
 }
 
 fn schema_complete(conn: &Connection) -> rusqlite::Result<bool> {
@@ -157,7 +169,7 @@ fn schema_complete(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(true)
 }
 
-/// 以只读方式校验一个候选数据库文件：SQLite 完整且结构兼容。
+/// 以只读方式校验一个候选数据库文件：SQLite 完整、外键无违例、schema 版本可识别且结构兼容。
 ///
 /// 只读打开可保证校验过程不修改被检文件（备份、临时恢复副本都走这里）。
 pub fn verify_database_file(path: &Path) -> rusqlite::Result<bool> {
@@ -166,6 +178,9 @@ pub fn verify_database_file(path: &Path) -> rusqlite::Result<bool> {
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
+    if !version_supported(&conn)? {
+        return Ok(false);
+    }
     if !integrity_ok(&conn)? {
         return Ok(false);
     }
@@ -307,9 +322,10 @@ impl Store {
             .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))
     }
 
-    /// 对当前连接做完整性检测：`PRAGMA integrity_check` 全为 `ok`，且必要表与列齐全（DW-001）。
+    /// 对当前连接做完整性检测：`PRAGMA integrity_check` 全为 `ok`、无外键违例、
+    /// schema 版本不高于本程序支持的版本，且必要表与列齐全（DW-001）。
     pub fn integrity_check(&self) -> rusqlite::Result<bool> {
-        if !integrity_ok(&self.conn)? {
+        if !version_supported(&self.conn)? || !integrity_ok(&self.conn)? {
             return Ok(false);
         }
         schema_complete(&self.conn)
@@ -1399,6 +1415,60 @@ mod tests {
         ] {
             cleanup(path);
         }
+    }
+
+    #[test]
+    fn verify_database_file_rejects_future_schema_version() {
+        // DW-001 复审：来自更新版本的数据库必须被拒绝
+        let path = temp_db_path("future-version");
+        cleanup(&path);
+        {
+            let mut store = Store::open(&path).unwrap();
+            store.seed(&[("alpha", "", "")]).unwrap();
+            store
+                .conn
+                .execute_batch(&format!("PRAGMA user_version = {}", SCHEMA_VERSION + 1))
+                .unwrap();
+        }
+        assert!(!verify_database_file(&path).unwrap());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn verify_database_file_accepts_legacy_version_zero() {
+        // 上一版应用留下的库（user_version = 0）应仍可作为有效备份恢复
+        let path = temp_db_path("legacy-version");
+        cleanup(&path);
+        {
+            let mut store = Store::open(&path).unwrap();
+            store.seed(&[("alpha", "", "")]).unwrap();
+            store.conn.execute_batch("PRAGMA user_version = 0").unwrap();
+        }
+        assert!(verify_database_file(&path).unwrap());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn verify_database_file_rejects_foreign_key_violations() {
+        // DW-001 复审：外键违例必须让备份校验失败
+        let path = temp_db_path("fk-violation");
+        cleanup(&path);
+        {
+            let mut store = Store::open(&path).unwrap();
+            store.seed(&[("alpha", "", "")]).unwrap();
+        }
+        {
+            // 关闭外键后写入一条孤儿关联，模拟历史遗留/非法数据
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            conn.execute(
+                "INSERT INTO word_book(word_id, book_id) VALUES(99999, 'missing')",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(!verify_database_file(&path).unwrap());
+        cleanup(&path);
     }
 
     #[test]

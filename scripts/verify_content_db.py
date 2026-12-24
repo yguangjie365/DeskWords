@@ -7,6 +7,7 @@
 用法：
     python scripts/verify_content_db.py
     python scripts/verify_content_db.py --seed dist/deskwords.db --runtime target/release/data/deskwords.db
+    python scripts/verify_content_db.py --seed dist/deskwords.db --skip-runtime   # 打包构建阶段
 """
 
 import argparse
@@ -287,10 +288,18 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed", default="dist/deskwords.db")
     parser.add_argument("--runtime", default="target/release/data/deskwords.db")
+    parser.add_argument(
+        "--skip-runtime",
+        action="store_true",
+        help="跳过运行库检查（打包阶段只验证种子库，运行库由本机运行或 measure.ps1 产生）",
+    )
     args = parser.parse_args()
 
     verify_seed(args.seed)
-    verify_runtime(args.runtime)
+    if args.skip_runtime:
+        print("\n== runtime: skipped (--skip-runtime)")
+    else:
+        verify_runtime(args.runtime)
 
     print(f"\n{checks} checks, {len(failures)} failed")
     if failures:
