@@ -206,8 +206,9 @@ static HOTKEY_SCHEME: AtomicIsize = AtomicIsize::new(0);
 /// 实测 Georgia Bold 48px 下 internationalization 宽约 500px，可单行完整显示。
 const CARD_WIDTH: i32 = 600;
 const CARD_COLLAPSED_LINES_MAX: usize = 5;
-const CARD_ROW_H: i32 = 32;
-/// 收起态动态高度基线：36 + 76 + 8 + 32 + 16 + 36 = 204，再加 32 × 释义行数
+/// 释义行距（2026-12-25 批注：由 32 调至 36，行间更透气）。
+const CARD_ROW_H: i32 = 36;
+/// 收起态动态高度基线：36 + 76 + 8 + 32 + 16 + 36 = 204，再加 36 × 释义行数
 const CARD_COLLAPSED_BASE_H: i32 = 204;
 const CARD_TOP_PAD: i32 = 36;
 const CARD_PAD: i32 = 40;
@@ -5973,13 +5974,13 @@ mod tests {
     fn collapsed_height_scales_with_lines_and_caps_at_five() {
         assert_eq!(CARD_WIDTH, 600);
         assert_eq!(CARD_COLLAPSED_LINES_MAX, 5);
-        assert_eq!(CARD_ROW_H, 32);
+        assert_eq!(CARD_ROW_H, 36);
         let height =
             |n: usize| CARD_COLLAPSED_BASE_H + CARD_ROW_H * n.min(CARD_COLLAPSED_LINES_MAX) as i32;
         assert_eq!(height(0), 204);
-        assert_eq!(height(3), 300);
-        assert_eq!(height(5), 364);
-        assert_eq!(height(8), 364);
+        assert_eq!(height(3), 312);
+        assert_eq!(height(5), 384);
+        assert_eq!(height(8), 384);
     }
 
     #[test]
