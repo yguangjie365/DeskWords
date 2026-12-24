@@ -2,13 +2,21 @@
 """把白色背景的圆角方母版转成透明圆角的多尺寸 Windows .ico。
 
 母版（AI 生成）是深色圆角方卡贴在纯白底上，四角为不透明白色，
-直接缩放会得到带白角的图标。这里分三步：
+直接缩放会得到带白角/白边的图标。这里只做两件事，且避开一切“除法反解”：
 
-1. 几何 alpha：按母版实测的圆角半径，对母版每个像素计算圆角方覆盖度，
-   作为 alpha（四角严格 0），不再用亮度猜透明度——否则浅色的奶油色字母会被判成半透明。
-2. 反白还原：该像素颜色是 `P = a·C + (1−a)·255` 的混合结果，
-   按几何 a 反解出真实颜色 C，去除圆弧上的白色描边。
-3. 面积平均降采样：按源像素预乘值平均，各尺寸边缘自动保持抗锯齿。
+* **alpha 只由几何决定**：按母版实测圆角半径（相对边长 0.196）对每个目标像素
+  做 8×8 超采样，得到抗锯齿的圆角覆盖度。四角严格 0，直边严格 1，
+  不存在“半透明浅色边”。
+* **颜色只从内侧不透明区取样**：把目标像素映射回源图时，坐标被夹取到
+  `[inset, size − inset]`，因此永远不会读到母版自身那圈发白/带外发光的边缘，
+  也就不需要 `C = (P − (1−a)·255) / a` 这种在低 alpha 下会放大噪声的运算。
+
+历史教训（两次返工的原因）：
+
+1. 直接缩放母版 → 四角白色方块。
+2. 几何 alpha + 反白公式 → 边缘半透明浅灰（深色壁纸上显示为白边）；
+   根因是母版边缘并非“纯色卡 + 纯白”的二值混合，反白假设不成立。
+3. 离白度当 alpha → 奶油色字母被判成半透明，且低 alpha 处除法放大噪声。
 
 输入的 raw 文件是 PowerShell（GDI+）预缩放到 512 的 BGRA 原始字节，
 用来避开纯 Python 解码 PNG 的性能问题；输出为多尺寸 32bpp DIB 条目的 ICO，
@@ -24,81 +32,46 @@ import argparse
 import struct
 import zlib
 
-SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
-# 母版圆角半径相对边长的比例（实测 2048 px 母版：y=0 处暗区起于 x≈399，y≈400 才满宽）
-DEFAULT_RADIUS_RATIO = 0.195
+SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
+# 母版圆角半径 / 边长：2048 px 母版实测 402 px（y=0 处暗区起于 x≈399，y≈400 满宽，
+# 对角线首像素 119 px，与半径 402 的圆弧预测 117.7 一致）。
+RADIUS_RATIO = 0.196
+# 取样时向内夹取的源像素数：跳过母版自身 1–2 px 的软边与外发光。
+SOURCE_INSET = 2.0
+# 边界带宽度（相对边长）：该带内的颜色替换为卡内基色，去除母版的浅色描边/边缘高光。
+# 2048 px 母版的亮环位于 x≈76–100（3.7%–4.9%），因此带宽取 6.5% 才能完全覆盖，
+# 且参考点落在更深的纯卡面区域。
+EDGE_BAND = 0.065
 
 
-
-def load_raw(
-    path: str, size: int, stride: int, radius_ratio: float
-) -> list[tuple[float, float, float, float]]:
-    """读取 BGRA 原始像素，按圆角几何反解出预乘 (r, g, b, alpha)。"""
+def load_source(path: str, size: int, stride: int) -> list[tuple[float, float, float]]:
+    """读取 BGRA 原始像素为 (r, g, b) 列表（颜色只取内侧，无需要 alpha）。"""
     data = open(path, "rb").read()
-
-    def bgra(x: int, y: int) -> tuple[float, float, float]:
-        # 最外一列/行用内邻像素替代：GDI+ 缩放在图像边界会重采样出偏亮的 1px 边，
-        # 直接保留会在图标四周留下浅色描边。
-        cx = x
-        cy = y
-        if cx == 0:
-            cx = 1
-        elif cx == size - 1:
-            cx = size - 2
-        if cy == 0:
-            cy = 1
-        elif cy == size - 1:
-            cy = size - 2
-        p = cy * stride + cx * 4
-        return float(data[p + 2]), float(data[p + 1]), float(data[p])
-
-    radius = size * radius_ratio
-    pixels: list[tuple[float, float, float, float]] = []
+    colors: list[tuple[float, float, float]] = [(0.0, 0.0, 0.0)] * (size * size)
     for y in range(size):
+        row = y * stride
+        base = y * size
         for x in range(size):
-            coverage = rounded_coverage(x, y, size, radius)
-            if coverage <= 0.0:
-                pixels.append((0.0, 0.0, 0.0, 0.0))
-                continue
-            r, g, b = bgra(x, y)
-            if coverage >= 1.0:
-                pixels.append((r, g, b, 1.0))
-                continue
-            # P = a·C + (1−a)·255 → C = (P − (1−a)·255) / a
-            inv = (1.0 - coverage) * 255.0
-            cr = min(255.0, max(0.0, (r - inv) / coverage))
-            cg = min(255.0, max(0.0, (g - inv) / coverage))
-            cb = min(255.0, max(0.0, (b - inv) / coverage))
-            # 存预乘值，降采样时直接平均即可得到正确边缘
-            pixels.append((cr * coverage, cg * coverage, cb * coverage, coverage))
-    return pixels
+            p = row + x * 4
+            colors[base + x] = (float(data[p + 2]), float(data[p + 1]), float(data[p]))
+    return colors
 
 
 def rounded_coverage(x: int, y: int, size: int, radius: float, samples: int = 8) -> float:
-    """目标像素落在圆角方内的覆盖率（仅角落需要超采样）。"""
+    """像素落在圆角方内的覆盖率（只有四角需要超采样）。"""
     r = radius
     if r <= 0.0:
         return 1.0
-    inner_lo = r
-    inner_hi = size - r
-    if inner_lo <= x + 1 and x <= inner_hi and inner_lo <= y + 1 and y <= inner_hi:
+    if r <= x + 0 and x + 1 <= size - r and r <= y + 0 and y + 1 <= size - r:
         return 1.0
     hits = 0
     step = 1.0 / samples
     for j in range(samples):
         py = y + (j + 0.5) * step
+        cy = min(max(py, r), size - r)
         for i in range(samples):
             px = x + (i + 0.5) * step
-            cx = px
-            cy = py
-            if px < r:
-                cx = r
-            elif px > size - r:
-                cx = size - r
-            if py < r:
-                cy = r
-            elif py > size - r:
-                cy = size - r
+            cx = min(max(px, r), size - r)
             dx = px - cx
             dy = py - cy
             if dx * dx + dy * dy <= r * r:
@@ -106,46 +79,108 @@ def rounded_coverage(x: int, y: int, size: int, radius: float, samples: int = 8)
     return hits / float(samples * samples)
 
 
-def resample(
-    src: list[tuple[float, float, float, float]],
-    src_size: int,
-    dst_size: int,
+def rounded_sdf(px: float, py: float, size: int, radius: float) -> float:
+    """圆角矩形的有符号距离：<0 在内、0 在边界、>0 在外。"""
+    half = size / 2.0
+    qx = abs(px - half) - (half - radius)
+    qy = abs(py - half) - (half - radius)
+    ax = max(qx, 0.0)
+    ay = max(qy, 0.0)
+    return (ax * ax + ay * ay) ** 0.5 + min(max(qx, qy), 0.0) - radius
+
+
+def clamp_inside(px: float, py: float, size: int, radius: float, depth: float) -> tuple[float, float]:
+    """把点沿指向画布中心的方向推进，使其位于边界内侧至少 `depth` 像素。"""
+    half = size / 2.0
+    dx = half - px
+    dy = half - py
+    dist = (dx * dx + dy * dy) ** 0.5
+    if dist <= 0.0:
+        return px, py
+    need = -rounded_sdf(px, py, size, radius) + depth
+    if need <= 0.0:
+        return px, py
+    step = min(need, dist * 0.9)
+    return px + dx / dist * step, py + dy / dist * step
+
+
+def sample_color(
+    src: list[tuple[float, float, float]], src_size: int, px: float, py: float
+) -> tuple[float, float, float]:
+    """按源图坐标取样；越界点先夹进图像与圆角内部，边界带内的颜色替换为内部基色。
+
+    母版自带一圈浅色描边/边缘高光（约在边界内 1–2.5% 处），在深色壁纸上表现为白边。
+    因此边界带内的取样点向内推进 `EDGE_BAND`，用卡内基色覆盖该亮圈。
+    """
+    limit = SOURCE_INSET
+    px = min(max(px, limit), src_size - limit)
+    py = min(max(py, limit), src_size - limit)
+    radius = src_size * RADIUS_RATIO
+    cx = min(max(px, radius), src_size - radius)
+    cy = min(max(py, radius), src_size - radius)
+    dx = px - cx
+    dy = py - cy
+    dist = (dx * dx + dy * dy) ** 0.5
+    if dist > radius and dist > 0.0:
+        scale = radius * 0.98 / dist
+        px = cx + dx * scale
+        py = cy + dy * scale
+
+    band = src_size * EDGE_BAND
+    depth = -rounded_sdf(px, py, src_size, radius)
+    if depth < band:
+        rx, ry = clamp_inside(px, py, src_size, radius, band)
+        sx = int(min(max(rx, 0.0), src_size - 1))
+        sy = int(min(max(ry, 0.0), src_size - 1))
+        ref = src[sy * src_size + sx]
+        # 带内几乎全部替换为基色，只在带宽外缘留很窄的过渡，避免把亮环按比例残留
+        feather = max(band * 0.15, 1.0)
+        t = min(1.0, max(0.0, (band - depth) / feather))
+        sx = int(min(max(px, 0.0), src_size - 1))
+        sy = int(min(max(py, 0.0), src_size - 1))
+        base = src[sy * src_size + sx]
+        return (
+            base[0] * (1.0 - t) + ref[0] * t,
+            base[1] * (1.0 - t) + ref[1] * t,
+            base[2] * (1.0 - t) + ref[2] * t,
+        )
+    sx = int(min(max(px, 0.0), src_size - 1))
+    sy = int(min(max(py, 0.0), src_size - 1))
+    return src[sy * src_size + sx]
+
+
+def render(
+    src: list[tuple[float, float, float]], src_size: int, dst_size: int
 ) -> list[tuple[int, int, int, int]]:
-    """面积平均降采样（源为预乘值），输出 RGBA 整数像素。"""
+    """按几何圆角生成 alpha，颜色从圆角内部取样，输出 RGBA 整数像素。"""
     ratio = src_size / float(dst_size)
     samples = max(1, min(4, int(round(ratio))))
     total = float(samples * samples)
+    radius = dst_size * RADIUS_RATIO
     out: list[tuple[int, int, int, int]] = []
     for y in range(dst_size):
         y0 = y * ratio
         for x in range(dst_size):
-            x0 = x * ratio
-            sr = sg = sb = sa = 0.0
-            for j in range(samples):
-                sy = int(y0 + (j + 0.5) * ratio / samples)
-                if sy >= src_size:
-                    sy = src_size - 1
-                base = sy * src_size
-                for i in range(samples):
-                    sx = int(x0 + (i + 0.5) * ratio / samples)
-                    if sx >= src_size:
-                        sx = src_size - 1
-                    pr, pg, pb, pa = src[base + sx]
-                    sr += pr
-                    sg += pg
-                    sb += pb
-                    sa += pa
-            alpha = sa / total
-            if alpha <= 0.0:
+            coverage = rounded_coverage(x, y, dst_size, radius)
+            if coverage < 0.02:
                 out.append((0, 0, 0, 0))
                 continue
-            # 预乘值除回 alpha 得到直通颜色
+            x0 = x * ratio
+            sr = sg = sb = 0.0
+            for j in range(samples):
+                py = y0 + (j + 0.5) * ratio / samples
+                for i in range(samples):
+                    px = x0 + (i + 0.5) * ratio / samples
+                    cr, cg, cb = sample_color(src, src_size, px, py)
+                    sr += cr
+                    sg += cg
+                    sb += cb
             out.append(
                 (
-                    int(round(min(255.0, sr / sa))),
-                    int(round(min(255.0, sg / sa))),
-                    int(round(min(255.0, sb / sa))),
-                    int(round(min(1.0, alpha) * 255.0)),
+                    int(round(min(255.0, sr / total))),
+                    int(round(min(255.0, sg / total))),
+                    int(round(min(255.0, sb / total))),
+                    int(round(coverage * 255.0)),
                 )
             )
     return out
@@ -230,16 +265,10 @@ def main() -> None:
     parser.add_argument("--size", type=int, required=True, help="raw 文件边长")
     parser.add_argument("--output", required=True, help="输出 .ico 路径")
     parser.add_argument("--preview", default=None, help="输出 256 px 透明 PNG 预览路径")
-    parser.add_argument(
-        "--radius-ratio",
-        type=float,
-        default=DEFAULT_RADIUS_RATIO,
-        help="圆角半径 / 边长，默认 0.195（2048 px 母版实测）",
-    )
     args = parser.parse_args()
 
-    src = load_raw(args.raw, args.size, args.size * 4, args.radius_ratio)
-    images = [(size, resample(src, args.size, size)) for size in SIZES]
+    src = load_source(args.raw, args.size, args.size * 4)
+    images = [(size, render(src, args.size, size)) for size in SIZES]
     total = write_ico(args.output, images)
     print(f"wrote {args.output} ({len(SIZES)} sizes, {total:,} bytes)")
     if args.preview:

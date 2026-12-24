@@ -11,8 +11,7 @@ param(
     [string]$Source = "docs\design\icon-master.png",
     [string]$Output = "crates\app\assets\DeskWords.ico",
     [string]$Preview = "crates\app\assets\DeskWords-icon.png",
-    [int]$Working = 512,
-    [double]$RadiusRatio = 0.195
+    [int]$Working = 512
 )
 
 $ErrorActionPreference = "Stop"
@@ -50,7 +49,7 @@ try {
         $src.Dispose()
     }
 
-    & $python (Join-Path $root "scripts\make_icon.py") --raw $temp --size $Working --output $outputPath --preview $previewPath --radius-ratio $RadiusRatio
+    & $python (Join-Path $root "scripts\make_icon.py") --raw $temp --size $Working --output $outputPath --preview $previewPath
     if ($LASTEXITCODE -ne 0) { throw "make_icon.py failed with exit code $LASTEXITCODE" }
 
     $ico = New-Object System.Drawing.Icon($outputPath)
