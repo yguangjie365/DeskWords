@@ -10,8 +10,8 @@ use std::io::Write;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use deskwords_core::Grade;
 use deskwords_store::{verify_database_file, CardDetails, SettingsUpdate, Stats, Store, WordCard};
@@ -748,6 +748,13 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// 动画专用单调时钟（毫秒）：基于 `Instant`（Windows 上为 QPC），不受系统时间同步或手动改时影响；
+/// 不改变 SQLite/日志使用 `now_ms()`/`now_secs()` 的业务时间语义（DW-022）。
+fn anim_now_ms() -> i64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as i64
+}
+
 fn today_days() -> i64 {
     now_secs() / 86_400
 }
@@ -1333,17 +1340,33 @@ fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// 临界阻尼弹簧单步（半隐式欧拉）：不越过目标、可中途改目标并保留当前速度（动画复审）。
+/// 临界阻尼弹簧（ζ=1）解析解单步：任意帧间隔下稳定，不会出现大步长反向抖动（DW-021）。
+///
+/// 令 `y = x - target`、`b = v + ω·y`、`e = e^{-ω·dt}`，则
+/// `x' = target + (y + b·dt)·e`、`v' = (v - ω·b·dt)·e`；越过目标时吸附归零。
 fn spring_step(x: f32, v: f32, target: f32, dt: f32) -> (f32, f32) {
-    let dt = dt.clamp(0.001, 0.05);
-    let a = SPRING_OMEGA * SPRING_OMEGA * (target - x) - 2.0 * SPRING_ZETA * SPRING_OMEGA * v;
-    let mut next_v = v + a * dt;
-    let mut next_x = x + next_v * dt;
+    debug_assert!(
+        (SPRING_ZETA - 1.0).abs() < f32::EPSILON,
+        "analytic step assumes critical damping (zeta = 1)"
+    );
+    let dt = dt.clamp(0.001, 0.25);
+    let omega = SPRING_OMEGA;
+    let y = x - target;
+    let b = v + omega * y;
+    let e = (-omega * dt).exp();
+    let mut next_x = target + (y + b * dt) * e;
+    let mut next_v = (v - omega * b * dt) * e;
     if (target - x).abs() > 1e-6 && (next_x - target) * (x - target) < 0.0 {
         next_x = target;
         next_v = 0.0;
     }
     (next_x.clamp(0.0, 1.0), next_v)
+}
+
+/// 仅当从完整收起态开始新一轮展开时，才按当前屏幕空间重新选择展开方向；
+/// 连续动画（含中途反向）沿用原锚点，避免运动支点突然切换（DW-023）。
+fn should_reselect_anchor(progress_milli: isize, velocity: f32, expanding: bool) -> bool {
+    expanding && progress_milli == 0 && velocity.abs() < 0.02
 }
 
 /// 分阶段显现进度：`t` 在 `[start, end]` 之间从 0 平滑到 1。
@@ -1382,8 +1405,26 @@ fn translation_row_alpha(
     }
 }
 
-/// 展开动画的窗口矩形（物理像素）。
-///
+/// 省略号显现进度：末行是新增行时跟随该行渐显；末行是收起态已有行时独立短淡入（0.55–0.80）；
+/// 不再使用 `t > 0.5` 硬切（DW-024）。
+fn ellipsis_alpha(
+    t: f32,
+    index: usize,
+    collapsed_visible: usize,
+    expanded_visible: usize,
+    line_count: usize,
+) -> f32 {
+    if index + 1 != expanded_visible || line_count <= expanded_visible {
+        return 0.0;
+    }
+    if index >= collapsed_visible {
+        translation_row_alpha(t, index, collapsed_visible, expanded_visible)
+    } else {
+        reveal_progress(t, 0.55, 0.80)
+    }
+}
+
+/// 展开动画的窗口矩形（物理像素）。///
 /// 视觉锚点规则（统一上下展开）：词头跟随**卡片顶边**，其相对顶边的偏移只由进度 `t` 决定
 /// （36 → 84 逻辑 px），不随展开方向变化；窗口矩形按 `expand_down` 固定顶边（向下生长）
 /// 或固定底边（向上生长）。向上展开时词头随顶边上移是卡片整体位移，而非额外的内部跳变。
@@ -1415,14 +1456,14 @@ unsafe fn start_hover_edge(hwnd: HWND, target: isize) {
         return;
     }
     HOVER_EDGE_TARGET.store(target, Ordering::SeqCst);
-    HOVER_EDGE_START.store(now_ms() as usize, Ordering::SeqCst);
+    HOVER_EDGE_START.store(anim_now_ms() as usize, Ordering::SeqCst);
     SetTimer(hwnd, TIMER_HOVER_EDGE, 16, None);
 }
 
 unsafe fn tick_hover_edge(hwnd: HWND) {
     let from = HOVER_EDGE_ANIM.load(Ordering::SeqCst);
     let to = HOVER_EDGE_TARGET.load(Ordering::SeqCst);
-    let elapsed = (now_ms() - HOVER_EDGE_START.load(Ordering::SeqCst) as i64).max(0) as f32;
+    let elapsed = (anim_now_ms() - HOVER_EDGE_START.load(Ordering::SeqCst) as i64).max(0) as f32;
     let t = (elapsed / HOVER_EDGE_MS as f32).clamp(0.0, 1.0);
     let eased = ease_out_cubic(t);
     let value = (from as f32 + (to - from) as f32 * eased).round() as isize;
@@ -1476,7 +1517,11 @@ unsafe fn should_expand_down(hwnd: HWND) -> bool {
 unsafe fn set_expanded(hwnd: HWND, expanded: bool) {
     let target = if expanded { 1000 } else { 0 };
     EXPANDED.store(if expanded { 1 } else { 0 }, Ordering::SeqCst);
-    if expanded {
+    if should_reselect_anchor(
+        EXPAND_ANIM.load(Ordering::SeqCst),
+        expand_velocity(),
+        expanded,
+    ) {
         EXPAND_DOWN.store(should_expand_down(hwnd), Ordering::SeqCst);
     }
     if !animations_enabled() {
@@ -1484,7 +1529,7 @@ unsafe fn set_expanded(hwnd: HWND, expanded: bool) {
         EXPAND_ANIM.store(target, Ordering::SeqCst);
         ANIM_TARGET.store(target, Ordering::SeqCst);
         set_expand_velocity(0.0);
-        ANIM_LAST_MS.store(now_ms() as usize, Ordering::SeqCst);
+        ANIM_LAST_MS.store(anim_now_ms() as usize, Ordering::SeqCst);
         let height = if expanded {
             spx(expanded_target())
         } else {
@@ -1522,7 +1567,7 @@ unsafe fn set_expanded(hwnd: HWND, expanded: bool) {
         return;
     }
     ANIM_TARGET.store(target, Ordering::SeqCst);
-    ANIM_LAST_MS.store(now_ms() as usize, Ordering::SeqCst);
+    ANIM_LAST_MS.store(anim_now_ms() as usize, Ordering::SeqCst);
     SetTimer(hwnd, TIMER_ANIM, 16, None);
 }
 
@@ -1532,12 +1577,12 @@ unsafe fn start_word_slide(hwnd: HWND) {
         return;
     }
     ANSWER_OFFSET.store(80, Ordering::SeqCst);
-    ANSWER_START.store(now_ms() as usize, Ordering::SeqCst);
+    ANSWER_START.store(anim_now_ms() as usize, Ordering::SeqCst);
     SetTimer(hwnd, TIMER_ANSWER, 16, None);
 }
 
 unsafe fn tick_word_slide(hwnd: HWND) {
-    let elapsed = (now_ms() - ANSWER_START.load(Ordering::SeqCst) as i64).max(0) as f32;
+    let elapsed = (anim_now_ms() - ANSWER_START.load(Ordering::SeqCst) as i64).max(0) as f32;
     let t = (elapsed / ANSWER_MS as f32).clamp(0.0, 1.0);
     let eased = ease_out_cubic(t);
     let offset = (80.0 * (1.0 - eased)).round() as isize;
@@ -1637,7 +1682,7 @@ unsafe fn sync_expanded_height(hwnd: HWND) {
 }
 
 unsafe fn tick_expand(hwnd: HWND) {
-    let now = now_ms();
+    let now = anim_now_ms();
     let last = ANIM_LAST_MS.swap(now as usize, Ordering::SeqCst) as i64;
     let dt = ((now - last).clamp(1, 50)) as f32 / 1000.0;
     let target = ANIM_TARGET.load(Ordering::SeqCst) as f32 / 1000.0;
@@ -2216,7 +2261,7 @@ unsafe fn draw_card_button(
 
 /// 触发发音并启动 140ms 点按反馈（轻微内缩 + 暖橙微光）。
 unsafe fn trigger_speak_press(hwnd: HWND) {
-    SPEAK_PRESS_START.store(now_ms() as usize, Ordering::SeqCst);
+    SPEAK_PRESS_START.store(anim_now_ms() as usize, Ordering::SeqCst);
     SetTimer(hwnd, TIMER_SPEAK_PRESS, 16, None);
     let word = {
         let ui = UI.lock().unwrap();
@@ -2430,6 +2475,20 @@ unsafe fn measure_text_height(hdc: HDC, font: HFONT, value: &str, width: i32) ->
     rect.bottom
 }
 
+/// 单行文本宽度（用于把省略号紧跟在释义文本之后单独绘制）。
+unsafe fn measure_text_width(hdc: HDC, font: HFONT, value: &str) -> i32 {
+    let old = SelectObject(hdc, font as HGDIOBJ);
+    let text = wide(value);
+    let mut size: SIZE = zeroed();
+    let ok = GetTextExtentPoint32W(hdc, text.as_ptr(), text.len() as i32 - 1, &mut size);
+    SelectObject(hdc, old);
+    if ok == 0 {
+        0
+    } else {
+        size.cx
+    }
+}
+
 /// 英文释义行的高度：有词性时正文列宽减 48，Paint 与布局计算共用。
 unsafe fn definition_line_height(hdc: HDC, font: HFONT, pos: &str, gloss: &str, width: i32) -> i32 {
     let text_width = if pos.is_empty() { width } else { width - 48 };
@@ -2552,7 +2611,7 @@ unsafe fn paint(hwnd: HWND) {
     let footer_dy = reveal_offset(t, 0.55, 0.95, 6);
     let press_start = SPEAK_PRESS_START.load(Ordering::SeqCst) as i64;
     let press = if press_start > 0 {
-        (1.0 - (now_ms() - press_start) as f32 / SPEAK_PRESS_MS as f32).clamp(0.0, 1.0)
+        (1.0 - (anim_now_ms() - press_start) as f32 / SPEAK_PRESS_MS as f32).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -2719,20 +2778,14 @@ unsafe fn paint(hwnd: HWND) {
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
         }
-        let mut shown = gloss.clone();
-        let ellipsis = t > 0.5
-            && index + 1 == layout.expanded_visible
-            && lines.len() > layout.expanded_visible;
-        if ellipsis {
-            shown.push('…');
-        }
         // 领域释义（[计]/[医]/[法]）降级为弱化色与较小字号，避免与核心释义同权
         let base_color = if domain_gloss { C_LABEL } else { C_PAPER };
+        let row_font = if domain_gloss { zh } else { trans };
         draw_text_clipped(
             hdc,
-            if domain_gloss { zh } else { trans },
+            row_font,
             blend(C_BG, base_color, alpha),
-            &shown,
+            gloss.as_str(),
             RECT {
                 left: pad + 48,
                 top: y,
@@ -2741,6 +2794,31 @@ unsafe fn paint(hwnd: HWND) {
             },
             DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
+        // 省略号单独绘制并跟随末行显现/短淡入，避免 50% 处突然出现或消失（DW-024）。
+        let ellipsis = ellipsis_alpha(
+            t,
+            index,
+            layout.collapsed_visible,
+            layout.expanded_visible,
+            lines.len(),
+        );
+        if ellipsis > 0.02 {
+            let text_width = measure_text_width(hdc, row_font, gloss.as_str());
+            let x = (pad + 48 + text_width + 2).min(content_right - 14);
+            draw_text(
+                hdc,
+                row_font,
+                blend(C_BG, base_color, ellipsis),
+                "…",
+                RECT {
+                    left: x,
+                    top: y,
+                    right: x + 14,
+                    bottom: y + 32,
+                },
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+        }
     }
 
     if detail_p > 0.02 {
@@ -5367,7 +5445,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     tick_word_slide(hwnd);
                 }
                 TIMER_SPEAK_PRESS => {
-                    let elapsed = now_ms() - SPEAK_PRESS_START.load(Ordering::SeqCst) as i64;
+                    let elapsed = anim_now_ms() - SPEAK_PRESS_START.load(Ordering::SeqCst) as i64;
                     if elapsed >= SPEAK_PRESS_MS {
                         SPEAK_PRESS_START.store(0, Ordering::SeqCst);
                         KillTimer(hwnd, TIMER_SPEAK_PRESS);
@@ -5767,13 +5845,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        clipboard_text_from_units, expand_frame_geometry, expanded_height_limit,
-        filter_concise_lines, fit_footer_into_height, footer_button_rects, footer_top_for_window,
-        inline_speaker_rect, invalidate_session_queue, now_secs, parse_translation_lines,
-        reconcile_session_queue, replace_database_from, reveal_offset, reveal_progress,
-        shown_phonetic_text, spring_step, today_days, topbar_icon_rects, translation_row_alpha,
-        valid_audio, word_tier, Ui, CARD_COLLAPSED_BASE_H, CARD_COLLAPSED_LINES_MAX, CARD_ROW_H,
-        CARD_TOP_PAD, CARD_WIDTH, CLIPBOARD_MAX_UNITS, RECT,
+        anim_now_ms, clipboard_text_from_units, ellipsis_alpha, expand_frame_geometry,
+        expanded_height_limit, filter_concise_lines, fit_footer_into_height, footer_button_rects,
+        footer_top_for_window, inline_speaker_rect, invalidate_session_queue, now_secs,
+        parse_translation_lines, reconcile_session_queue, replace_database_from, reveal_offset,
+        reveal_progress, should_reselect_anchor, shown_phonetic_text, spring_step, today_days,
+        topbar_icon_rects, translation_row_alpha, valid_audio, word_tier, Ui,
+        CARD_COLLAPSED_BASE_H, CARD_COLLAPSED_LINES_MAX, CARD_ROW_H, CARD_TOP_PAD, CARD_WIDTH,
+        CLIPBOARD_MAX_UNITS, RECT,
     };
     use std::collections::VecDeque;
 
@@ -6196,5 +6275,150 @@ mod tests {
             expand_frame_geometry(base, 600, 300, 700, 1.0, false).top,
             0
         );
+    }
+
+    // ---- 动画时序稳定性（DW-021 / DW-022 / DW-023 / DW-024） ----
+
+    #[test]
+    fn spring_step_stays_stable_for_large_and_irregular_frame_gaps() {
+        // DW-021：8/16/33/50ms 及不规则间隔下均单调收敛、无反向抖动
+        for dt in [0.008f32, 0.016, 0.033, 0.05] {
+            let mut x = 0.0f32;
+            let mut v = 0.0f32;
+            let mut prev = 0.0f32;
+            for _ in 0..400 {
+                let (next_x, next_v) = spring_step(x, v, 1.0, dt);
+                assert!(
+                    next_x + 1e-4 >= prev,
+                    "dt={dt}: progress regressed {prev} -> {next_x}"
+                );
+                assert!(next_x <= 1.0, "dt={dt}: overshoot {next_x}");
+                prev = next_x;
+                x = next_x;
+                v = next_v;
+            }
+            assert!((x - 1.0).abs() < 0.01, "dt={dt}: did not settle, x={x}");
+        }
+
+        let schedule = [0.008f32, 0.016, 0.05, 0.012, 0.033, 0.05, 0.008];
+        let mut x = 0.0f32;
+        let mut v = 0.0f32;
+        let mut prev = 0.0f32;
+        for (step, dt) in schedule.iter().cycle().take(140).enumerate() {
+            let (next_x, next_v) = spring_step(x, v, 1.0, *dt);
+            assert!(
+                next_x + 1e-4 >= prev,
+                "irregular dt at step {step}: {prev} -> {next_x}"
+            );
+            assert!(next_x <= 1.0);
+            prev = next_x;
+            x = next_x;
+            v = next_v;
+        }
+        assert!(
+            (x - 1.0).abs() < 0.02,
+            "irregular schedule did not settle: {x}"
+        );
+    }
+
+    #[test]
+    fn spring_reversal_is_stable_across_irregular_frames() {
+        // DW-021：多次中途反向 + 不规则帧间隔下不越界、不出现速度突变
+        let mut x = 0.0f32;
+        let mut v = 0.0f32;
+        let mut target = 1.0f32;
+        let schedule = [0.05f32, 0.012, 0.033, 0.008, 0.016];
+        for (step, dt) in schedule.iter().cycle().take(90).enumerate() {
+            if step % 14 == 7 {
+                target = 1.0 - target;
+            }
+            let (next_x, next_v) = spring_step(x, v, target, *dt);
+            assert!(
+                (0.0..=1.0).contains(&next_x),
+                "out of range at step {step}: {next_x}"
+            );
+            assert!(next_v.is_finite(), "non-finite velocity at step {step}");
+            assert!(
+                next_v.abs() < 24.0,
+                "velocity spike at step {step}: {next_v}"
+            );
+            assert!(
+                (next_v - v).abs() < 16.0,
+                "velocity jump at step {step}: {v} -> {next_v}"
+            );
+            x = next_x;
+            v = next_v;
+        }
+    }
+
+    #[test]
+    fn expand_anchor_kept_through_reversal_and_reselected_only_from_collapsed() {
+        // DW-023：连续动画（含中途反向）不重新选择锚点；完整收起后的新一轮展开才重选
+        let dt = 0.016;
+        let mut x = 0.0f32;
+        let mut v = 0.0f32;
+        // 完整收起 → 允许选择锚点
+        assert!(should_reselect_anchor(0, 0.0, true));
+        assert!(!should_reselect_anchor(0, 0.0, false));
+        // 向下展开到中段
+        for _ in 0..40 {
+            let (nx, nv) = spring_step(x, v, 1.0, dt);
+            x = nx;
+            v = nv;
+        }
+        assert!(x > 0.5 && x < 1.0);
+        let progress_milli = (x * 1000.0).round() as isize;
+        assert!(!should_reselect_anchor(progress_milli, v, true));
+        // 中途收起
+        for _ in 0..12 {
+            let (nx, nv) = spring_step(x, v, 0.0, dt);
+            x = nx;
+            v = nv;
+        }
+        assert!(x > 0.1 && x < 0.9, "mid reversal progress: {x}");
+        let progress_milli = (x * 1000.0).round() as isize;
+        assert!(
+            !should_reselect_anchor(progress_milli, v, true),
+            "reversal must not switch anchor mid-cycle"
+        );
+        // 收完并停稳后，下一次展开才重新选择
+        for _ in 0..400 {
+            let (nx, nv) = spring_step(x, v, 0.0, dt);
+            x = nx;
+            v = nv;
+        }
+        let progress_milli = (x * 1000.0).round() as isize;
+        assert!(
+            progress_milli == 0 && v.abs() < 0.02,
+            "settled: x={x} v={v}"
+        );
+        assert!(should_reselect_anchor(progress_milli, v, true));
+    }
+
+    #[test]
+    fn ellipsis_fades_with_last_row_without_midpoint_switch() {
+        // DW-024：省略号不再 50% 硬切，跟随末行显现（末行新增）或短淡入（末行为收起行）
+        assert_eq!(ellipsis_alpha(0.0, 5, 5, 6, 8), 0.0);
+        assert!((ellipsis_alpha(1.0, 5, 5, 6, 8) - 1.0).abs() < 1e-6);
+        assert!(
+            (ellipsis_alpha(0.501, 5, 5, 6, 8) - ellipsis_alpha(0.499, 5, 5, 6, 8)).abs() < 0.05
+        );
+        assert_eq!(ellipsis_alpha(0.0, 4, 5, 5, 6), 0.0);
+        assert!((ellipsis_alpha(1.0, 4, 5, 5, 6) - 1.0).abs() < 1e-6);
+        assert!(
+            (ellipsis_alpha(0.501, 4, 5, 5, 6) - ellipsis_alpha(0.499, 4, 5, 5, 6)).abs() < 0.05
+        );
+        // 没有溢出、或不是最后一行时不显示
+        assert_eq!(ellipsis_alpha(1.0, 4, 5, 5, 5), 0.0);
+        assert_eq!(ellipsis_alpha(1.0, 3, 5, 5, 6), 0.0);
+    }
+
+    #[test]
+    fn anim_clock_is_monotonic() {
+        // DW-022：动画时钟与墙上时钟解耦，读取不回退
+        let first = anim_now_ms();
+        let second = anim_now_ms();
+        assert!(first >= 0);
+        assert!(second >= first);
     }
 }
