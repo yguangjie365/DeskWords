@@ -8,7 +8,10 @@
 use std::path::Path;
 
 use deskwords_core::{review, CardState, Grade};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+
+/// 当前 schema 版本，写入 `PRAGMA user_version`（DW-013）。
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS word (
@@ -73,6 +76,101 @@ CREATE TABLE IF NOT EXISTS review_event (
 CREATE INDEX IF NOT EXISTS idx_state_due ON learning_state(due_day);
 CREATE INDEX IF NOT EXISTS idx_event_day ON review_event(day);
 ";
+
+/// 每个连接都要显式开启外键约束（DW-012）：SQLite 默认不执行声明出来的外键。
+fn configure(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "foreign_keys", "ON")
+}
+
+/// 应用依赖的表与列；恢复备份前据此判定结构是否兼容（DW-001）。
+const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
+    (
+        "word",
+        &["id", "spelling", "phonetic", "translation", "definition"],
+    ),
+    ("book", &["id", "name", "word_count"]),
+    ("word_book", &["word_id", "book_id"]),
+    ("enabled_book", &["book_id"]),
+    ("root", &["key", "meaning", "origin", "class"]),
+    ("word_root", &["word_id", "root_key"]),
+    ("sentence", &["id", "english", "chinese"]),
+    ("word_sentence", &["word_id", "sentence_id"]),
+    ("setting", &["key", "value"]),
+    (
+        "learning_state",
+        &[
+            "word_id",
+            "ef",
+            "interval_days",
+            "repetitions",
+            "due_day",
+            "started_day",
+        ],
+    ),
+    (
+        "review_event",
+        &[
+            "id",
+            "word_id",
+            "day",
+            "grade",
+            "reviewed_at",
+            "interval_days",
+        ],
+    ),
+];
+
+fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    rows.collect()
+}
+
+fn integrity_ok(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut count = 0usize;
+    for row in rows {
+        count += 1;
+        if row? != "ok" {
+            return Ok(false);
+        }
+    }
+    Ok(count > 0)
+}
+
+fn schema_complete(conn: &Connection) -> rusqlite::Result<bool> {
+    for (table, columns) in REQUIRED_COLUMNS {
+        let existing = table_columns(conn, table)?;
+        if existing.is_empty() {
+            return Ok(false);
+        }
+        for column in *columns {
+            if !existing
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(column))
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// 以只读方式校验一个候选数据库文件：SQLite 完整且结构兼容。
+///
+/// 只读打开可保证校验过程不修改被检文件（备份、临时恢复副本都走这里）。
+pub fn verify_database_file(path: &Path) -> rusqlite::Result<bool> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    if !integrity_ok(&conn)? {
+        return Ok(false);
+    }
+    schema_complete(&conn)
+}
 
 /// 卡片展示所需的单词信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +238,16 @@ pub struct ImportEntry {
     pub books: Vec<(String, String)>,
 }
 
+/// 设置窗口一次保存的全部字段；整体在单个事务中落库（DW-003）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsUpdate {
+    pub enabled_books: Vec<String>,
+    pub daily_new_limit: i64,
+    pub hotkey_scheme: i64,
+    pub opacity: i64,
+    pub accent: i64,
+}
+
 /// 本地数据库。
 pub struct Store {
     conn: Connection,
@@ -148,6 +256,7 @@ pub struct Store {
 impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
+        configure(&conn)?;
         let store = Self { conn };
         store.migrate()?;
         Ok(store)
@@ -155,27 +264,55 @@ impl Store {
 
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         let conn = Connection::open_in_memory()?;
+        configure(&conn)?;
         let store = Self { conn };
         store.migrate()?;
         Ok(store)
     }
 
+    /// 迁移只做“缺列补齐”，列是否存在由 `PRAGMA table_info` 判定，
+    /// 不再用忽略 `ALTER TABLE` 错误的方式猜测（DW-013）。
     fn migrate(&self) -> rusqlite::Result<()> {
         self.conn.execute_batch(SCHEMA)?;
-        // 兼容早期开发库：旧版 word 表没有 definition 列。列已存在时忽略错误。
-        let _ = self.conn.execute(
-            "ALTER TABLE word ADD COLUMN definition TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = self.conn.execute(
-            "ALTER TABLE learning_state ADD COLUMN started_day INTEGER NOT NULL DEFAULT -1",
-            [],
-        );
-        let _ = self.conn.execute(
-            "ALTER TABLE review_event ADD COLUMN interval_days INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
+        self.ensure_column("word", "definition", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_column(
+            "learning_state",
+            "started_day",
+            "INTEGER NOT NULL DEFAULT -1",
+        )?;
+        self.ensure_column(
+            "review_event",
+            "interval_days",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < SCHEMA_VERSION {
+            self.conn
+                .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
         Ok(())
+    }
+
+    fn ensure_column(&self, table: &str, column: &str, decl: &str) -> rusqlite::Result<()> {
+        let existing = table_columns(&self.conn, table)?;
+        if existing
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(column))
+        {
+            return Ok(());
+        }
+        self.conn
+            .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))
+    }
+
+    /// 对当前连接做完整性检测：`PRAGMA integrity_check` 全为 `ok`，且必要表与列齐全（DW-001）。
+    pub fn integrity_check(&self) -> rusqlite::Result<bool> {
+        if !integrity_ok(&self.conn)? {
+            return Ok(false);
+        }
+        schema_complete(&self.conn)
     }
 
     pub fn word_count(&self) -> rusqlite::Result<i64> {
@@ -225,7 +362,11 @@ impl Store {
         let tx = self.conn.transaction()?;
         {
             let mut insert_root = tx.prepare(
-                "INSERT OR REPLACE INTO root(key, meaning, origin, class) VALUES(?1, ?2, ?3, ?4)",
+                "INSERT INTO root(key, meaning, origin, class) VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(key) DO UPDATE SET
+                    meaning = excluded.meaning,
+                    origin = excluded.origin,
+                    class = excluded.class",
             )?;
             let mut find_word =
                 tx.prepare("SELECT id FROM word WHERE lower(spelling) = lower(?1)")?;
@@ -456,6 +597,34 @@ impl Store {
         tx.commit()
     }
 
+    /// 单个事务写入设置窗口的全部字段；任一项失败则整体回滚（DW-003）。
+    pub fn save_settings(&mut self, update: &SettingsUpdate) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM enabled_book", [])?;
+        for id in &update.enabled_books {
+            tx.execute(
+                "INSERT OR IGNORE INTO enabled_book(book_id) VALUES(?1)",
+                params![id],
+            )?;
+        }
+        let upsert = "INSERT INTO setting(key, value) VALUES(?1, ?2)
+                      ON CONFLICT(key) DO UPDATE SET value = excluded.value";
+        tx.execute(
+            upsert,
+            params![
+                "daily_new",
+                update.daily_new_limit.clamp(5, 100).to_string()
+            ],
+        )?;
+        tx.execute(
+            upsert,
+            params!["hotkey_scheme", update.hotkey_scheme.to_string()],
+        )?;
+        tx.execute(upsert, params!["opacity", update.opacity.to_string()])?;
+        tx.execute(upsert, params!["accent", update.accent.to_string()])?;
+        tx.commit()
+    }
+
     /// 首次启动时默认启用全部词书；已有选择则不动。
     pub fn ensure_enabled_books(&mut self) -> rusqlite::Result<()> {
         let count: i64 = self
@@ -585,6 +754,8 @@ impl Store {
     }
 
     /// 记录一次作答并推进调度。
+    ///
+    /// 学习状态与作答事件必须在同一事务里提交，避免出现“状态已改、事件缺失”（DW-002）。
     pub fn answer(
         &mut self,
         word_id: i64,
@@ -592,7 +763,8 @@ impl Store {
         today: i64,
         reviewed_at: i64,
     ) -> rusqlite::Result<()> {
-        let state = self.load_state(word_id)?;
+        let tx = self.conn.transaction()?;
+        let state = load_state_from(&tx, word_id)?;
         let outcome = review(state, grade);
         let due_day = if outcome.requeue_today {
             today
@@ -600,7 +772,7 @@ impl Store {
             today + outcome.next.interval_days as i64
         };
 
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO learning_state(word_id, ef, interval_days, repetitions, due_day, started_day)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(word_id) DO UPDATE SET
@@ -619,7 +791,7 @@ impl Store {
             ],
         )?;
 
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO review_event(word_id, day, grade, reviewed_at, interval_days)
              VALUES(?1, ?2, ?3, ?4, ?5)",
             params![
@@ -631,7 +803,7 @@ impl Store {
             ],
         )?;
 
-        Ok(())
+        tx.commit()
     }
 
     /// 统计面板数据（今日完成、待复习、连续天数、正确率、遗忘曲线）。
@@ -716,22 +888,26 @@ impl Store {
             .query_row("SELECT COUNT(*) FROM review_event", [], |row| row.get(0))
     }
 
+    #[cfg(test)]
     fn load_state(&self, word_id: i64) -> rusqlite::Result<CardState> {
-        self.conn
-            .query_row(
-                "SELECT ef, interval_days, repetitions FROM learning_state WHERE word_id = ?1",
-                params![word_id],
-                |row| {
-                    Ok(CardState {
-                        ef: row.get(0)?,
-                        interval_days: row.get::<_, i64>(1)? as u32,
-                        repetitions: row.get::<_, i64>(2)? as u32,
-                    })
-                },
-            )
-            .optional()
-            .map(|state| state.unwrap_or_default())
+        load_state_from(&self.conn, word_id)
     }
+}
+
+fn load_state_from(conn: &Connection, word_id: i64) -> rusqlite::Result<CardState> {
+    conn.query_row(
+        "SELECT ef, interval_days, repetitions FROM learning_state WHERE word_id = ?1",
+        params![word_id],
+        |row| {
+            Ok(CardState {
+                ef: row.get(0)?,
+                interval_days: row.get::<_, i64>(1)? as u32,
+                repetitions: row.get::<_, i64>(2)? as u32,
+            })
+        },
+    )
+    .optional()
+    .map(|state| state.unwrap_or_default())
 }
 
 fn grade_text(grade: Grade) -> &'static str {
@@ -1000,5 +1176,284 @@ mod tests {
         assert_eq!(state.interval_days, 1);
         assert_eq!(store.due_count(5).unwrap(), 1);
         assert_eq!(store.stats(5).unwrap().today_done, 1);
+    }
+
+    // ---- 审查修复回归测试（DW-001 / DW-002 / DW-003 / DW-012 / DW-013） ----
+
+    fn temp_db_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("deskwords-test-{tag}-{}.db", std::process::id()))
+    }
+
+    fn cleanup(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn answer_rolls_back_when_review_event_insert_fails() {
+        // DW-002：作答事件写入失败时，learning_state 不得被改动
+        let mut store = seeded();
+        let card = store.next_card(0).unwrap().unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_review_event BEFORE INSERT ON review_event
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+
+        assert!(store.answer(card.id, Grade::Know, 0, 1000).is_err());
+        assert_eq!(store.event_count().unwrap(), 0);
+        let state_rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM learning_state", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(state_rows, 0);
+    }
+
+    #[test]
+    fn foreign_keys_are_enforced() {
+        // DW-012：声明过的外键必须真正生效
+        let store = seeded();
+        assert!(store
+            .conn
+            .execute(
+                "INSERT INTO word_book(word_id, book_id) VALUES(99999, 'missing')",
+                [],
+            )
+            .is_err());
+        store
+            .conn
+            .execute(
+                "INSERT INTO root(key, meaning, origin, class) VALUES('r', '', '', '')",
+                [],
+            )
+            .unwrap();
+        assert!(store
+            .conn
+            .execute(
+                "INSERT INTO word_root(word_id, root_key) VALUES(99999, 'r')",
+                [],
+            )
+            .is_err());
+        assert!(store
+            .conn
+            .execute(
+                "INSERT INTO word_root(word_id, root_key) VALUES(1, 'missing-root')",
+                [],
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn reimporting_roots_keeps_links() {
+        // 外键生效后，重复导入词根不能因 REPLACE 删父行而失败
+        let mut store = Store::open_in_memory().unwrap();
+        store.seed(&[("perceive", "", "")]).unwrap();
+        let root = RootEntry {
+            key: "-ceive".to_string(),
+            meaning: "to take".to_string(),
+            origin: String::new(),
+            class: "root".to_string(),
+            examples: vec!["perceive".to_string()],
+        };
+        store.import_roots(std::slice::from_ref(&root)).unwrap();
+        store.import_roots(&[root]).unwrap();
+        assert_eq!(store.root_count().unwrap(), 1);
+        assert_eq!(store.root_link_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn migration_adds_missing_columns_to_legacy_database() {
+        // DW-013：老库缺列时按 table_info 补齐，并写入 schema 版本
+        let path = temp_db_path("legacy");
+        cleanup(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE word (
+                    id INTEGER PRIMARY KEY,
+                    spelling TEXT NOT NULL UNIQUE,
+                    phonetic TEXT NOT NULL DEFAULT '',
+                    translation TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE TABLE learning_state (
+                    word_id INTEGER PRIMARY KEY,
+                    ef REAL NOT NULL DEFAULT 2.5,
+                    interval_days INTEGER NOT NULL DEFAULT 0,
+                    repetitions INTEGER NOT NULL DEFAULT 0,
+                    due_day INTEGER NOT NULL
+                 );
+                 CREATE TABLE review_event (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    word_id INTEGER NOT NULL,
+                    day INTEGER NOT NULL,
+                    grade TEXT NOT NULL,
+                    reviewed_at INTEGER NOT NULL
+                 );
+                 INSERT INTO word(spelling, phonetic, translation) VALUES('alpha', '/a/', '第一个');",
+            )
+            .unwrap();
+        }
+
+        let mut store = Store::open(&path).unwrap();
+        assert!(store.integrity_check().unwrap());
+        let card = store.next_card(0).unwrap().unwrap();
+        store.answer(card.id, Grade::Know, 0, 1000).unwrap();
+        assert_eq!(store.new_words_today(0).unwrap(), 1);
+        assert_eq!(store.stats(0).unwrap().today_done, 1);
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        drop(store);
+        cleanup(&path);
+    }
+
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn migration_error_is_not_silently_ignored() {
+        // DW-013：只读且缺列的老库必须迁移失败，而不是吞掉错误继续打开
+        let path = temp_db_path("readonly");
+        cleanup(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE word (
+                    id INTEGER PRIMARY KEY,
+                    spelling TEXT NOT NULL UNIQUE,
+                    phonetic TEXT NOT NULL DEFAULT '',
+                    translation TEXT NOT NULL DEFAULT ''
+                 );",
+            )
+            .unwrap();
+        }
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+
+        let result = Store::open(&path);
+
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&path, perms).unwrap();
+        assert!(result.is_err());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn verify_database_file_accepts_valid_and_rejects_broken() {
+        // DW-001：恢复前的候选文件校验
+        let good = temp_db_path("good");
+        cleanup(&good);
+        {
+            let mut store = Store::open(&good).unwrap();
+            store.seed(&[("alpha", "", "")]).unwrap();
+            assert!(store.integrity_check().unwrap());
+        }
+        assert!(verify_database_file(&good).unwrap());
+
+        let empty = temp_db_path("empty");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(!matches!(verify_database_file(&empty), Ok(true)));
+
+        let garbage = temp_db_path("garbage");
+        std::fs::write(&garbage, b"not a sqlite database at all, just plain text").unwrap();
+        assert!(!matches!(verify_database_file(&garbage), Ok(true)));
+
+        let bytes = std::fs::read(&good).unwrap();
+        let truncated = temp_db_path("truncated");
+        std::fs::write(&truncated, &bytes[..bytes.len() / 3]).unwrap();
+        assert!(!matches!(verify_database_file(&truncated), Ok(true)));
+
+        let missing_tables = temp_db_path("missing-tables");
+        {
+            let conn = Connection::open(&missing_tables).unwrap();
+            conn.execute_batch("CREATE TABLE only_one(id INTEGER);")
+                .unwrap();
+        }
+        assert!(!verify_database_file(&missing_tables).unwrap());
+
+        let missing_column = temp_db_path("missing-column");
+        {
+            let conn = Connection::open(&missing_column).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE word (
+                    id INTEGER PRIMARY KEY,
+                    spelling TEXT NOT NULL UNIQUE,
+                    phonetic TEXT NOT NULL DEFAULT '',
+                    translation TEXT NOT NULL DEFAULT ''
+                 );",
+            )
+            .unwrap();
+        }
+        assert!(!verify_database_file(&missing_column).unwrap());
+
+        for path in [
+            &good,
+            &empty,
+            &garbage,
+            &truncated,
+            &missing_tables,
+            &missing_column,
+        ] {
+            cleanup(path);
+        }
+    }
+
+    #[test]
+    fn save_settings_is_atomic() {
+        // DW-003：任一项写入失败时全部设置保持原值
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .import_entries(&[sample_entry("alpha", "cet4"), sample_entry("beta", "cet6")])
+            .unwrap();
+        store.set_enabled_books(&["cet4".to_string()]).unwrap();
+        store.set_daily_new_limit(10).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_accent BEFORE INSERT ON setting
+                 WHEN NEW.key = 'accent' BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+
+        let update = SettingsUpdate {
+            enabled_books: vec!["cet6".to_string()],
+            daily_new_limit: 30,
+            hotkey_scheme: 2,
+            opacity: 80,
+            accent: 1,
+        };
+        assert!(store.save_settings(&update).is_err());
+        assert_eq!(store.enabled_book_ids().unwrap(), vec!["cet4".to_string()]);
+        assert_eq!(store.daily_new_limit().unwrap(), 10);
+        assert_eq!(store.setting("hotkey_scheme").unwrap(), None);
+        assert_eq!(store.setting("opacity").unwrap(), None);
+        assert_eq!(store.setting("accent").unwrap(), None);
+    }
+
+    #[test]
+    fn save_settings_persists_all_fields() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .import_entries(&[sample_entry("alpha", "cet4"), sample_entry("beta", "cet6")])
+            .unwrap();
+        let update = SettingsUpdate {
+            enabled_books: vec!["cet6".to_string()],
+            daily_new_limit: 30,
+            hotkey_scheme: 1,
+            opacity: 85,
+            accent: 1,
+        };
+        store.save_settings(&update).unwrap();
+        assert_eq!(store.enabled_book_ids().unwrap(), vec!["cet6".to_string()]);
+        assert_eq!(store.daily_new_limit().unwrap(), 30);
+        assert_eq!(
+            store.setting("hotkey_scheme").unwrap().as_deref(),
+            Some("1")
+        );
+        assert_eq!(store.setting("opacity").unwrap().as_deref(), Some("85"));
+        assert_eq!(store.setting("accent").unwrap().as_deref(), Some("1"));
     }
 }

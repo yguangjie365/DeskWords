@@ -13,3 +13,4 @@ __pycache__/
 /docs/
 /PROJECT.md
 /AGENTS.md
+*.log.1

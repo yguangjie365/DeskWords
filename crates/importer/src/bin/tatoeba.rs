@@ -93,7 +93,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     println!("chinese sentences: {}", chinese.len());
 
-    // 2. 英文候选句：包含至少一个目标词
+    // 2. 英文 → 中文关联：只保留有中文译文的英文句（DW-017：先筛译文，再消耗候选配额）
+    let mut translations: HashMap<i64, i64> = HashMap::new();
+    for line in BufReader::new(File::open(&args.links)?).lines() {
+        let line = line?;
+        let mut parts = line.split('\t');
+        let (Some(english), Some(translated)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(english), Ok(translated)) = (english.parse::<i64>(), translated.parse::<i64>()) {
+            if chinese.contains_key(&translated) {
+                translations.entry(english).or_insert(translated);
+            }
+        }
+    }
+    println!("english sentences with translation: {}", translations.len());
+
+    // 3. 英文候选句：包含至少一个目标词；每词候选上限只被有译文的句子消耗
     let mut candidates: HashMap<i64, (String, Vec<i64>)> = HashMap::new();
     let mut per_word: HashMap<i64, usize> = HashMap::new();
 
@@ -104,6 +120,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             continue;
         };
         let Ok(id) = id.parse::<i64>() else { continue };
+        if !translations.contains_key(&id) {
+            continue;
+        }
 
         let words = tokens(text);
         if words.len() < 3 || words.len() > 20 {
@@ -128,22 +147,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     println!("english candidates: {}", candidates.len());
-
-    // 3. 只保留有中文译文的候选句
-    let mut translations: HashMap<i64, i64> = HashMap::new();
-    for line in BufReader::new(File::open(&args.links)?).lines() {
-        let line = line?;
-        let mut parts = line.split('\t');
-        let (Some(english), Some(translated)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        if let (Ok(english), Ok(translated)) = (english.parse::<i64>(), translated.parse::<i64>()) {
-            if candidates.contains_key(&english) && chinese.contains_key(&translated) {
-                translations.entry(english).or_insert(translated);
-            }
-        }
-    }
-    println!("candidates with translation: {}", translations.len());
 
     // 4. 每词最多 3 条，按句子 id 顺序挑选
     let mut used_per_word: HashMap<i64, usize> = HashMap::new();

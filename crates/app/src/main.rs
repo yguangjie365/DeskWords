@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deskwords_core::Grade;
-use deskwords_store::{CardDetails, Stats, Store, WordCard};
+use deskwords_store::{verify_database_file, CardDetails, SettingsUpdate, Stats, Store, WordCard};
 use windows::core::HSTRING;
 use windows::Win32::Media::Speech::{ISpVoice, SpVoice};
 use windows::Win32::System::Com::{
@@ -39,8 +39,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::Media::Multimedia::mciSendStringW;
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
 use windows_sys::Win32::System::DataExchange::{
@@ -51,7 +52,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     SetUnhandledExceptionFilter, EXCEPTION_POINTERS,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -300,13 +301,24 @@ fn debug_log(msg: &str) {
     }
 }
 
+const LOG_MAX_BYTES: u64 = 256 * 1024;
+
 fn log(msg: &str) {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
+            let path = dir.join("app.log");
+            // 简单的单备份轮转：超过上限就把当前日志滚到 app.log.1（DW-016）。
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if meta.len() > LOG_MAX_BYTES {
+                    let old = dir.join("app.log.1");
+                    let _ = std::fs::remove_file(&old);
+                    let _ = std::fs::rename(&path, &old);
+                }
+            }
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(dir.join("app.log"))
+                .open(&path)
             {
                 let _ = writeln!(f, "{msg}");
             }
@@ -366,7 +378,28 @@ fn valid_audio(data: &[u8], accent: i64) -> bool {
     }
 }
 
+/// 读取 HTTP 数值型响应头（状态码、Content-Length 等）。
+unsafe fn http_query_number(request: *mut core::ffi::c_void, query: u32) -> Option<u32> {
+    let mut value: u32 = 0;
+    let mut len = std::mem::size_of::<u32>() as u32;
+    let ok = WinHttpQueryHeaders(
+        request,
+        query | WINHTTP_QUERY_FLAG_NUMBER,
+        null(),
+        &mut value as *mut u32 as *mut core::ffi::c_void,
+        &mut len,
+        null_mut(),
+    );
+    if ok == 0 {
+        None
+    } else {
+        Some(value)
+    }
+}
+
 /// WinHTTP 拉取有道词典真人发音，3 秒级超时，零外部依赖。
+///
+/// 只接受 HTTP 200、有长度上限、传输完整（读到流的正常结束且与 Content-Length 一致）的响应（DW-007）。
 unsafe fn https_get(host: &str, object: &str) -> Option<Vec<u8>> {
     let session = WinHttpOpen(
         wide("DeskWords").as_ptr(),
@@ -398,44 +431,61 @@ unsafe fn https_get(host: &str, object: &str) -> Option<Vec<u8>> {
         WinHttpCloseHandle(session);
         return None;
     }
-    let mut out = Vec::new();
+    let mut body: Option<Vec<u8>> = None;
     if WinHttpSendRequest(request, null(), 0, null(), 0, 0, 0) != 0
         && WinHttpReceiveResponse(request, null_mut()) != 0
     {
-        loop {
-            let mut avail = 0u32;
-            if WinHttpQueryDataAvailable(request, &mut avail) == 0 || avail == 0 {
-                break;
+        let status_ok = http_query_number(request, WINHTTP_QUERY_STATUS_CODE) == Some(200);
+        let content_length = http_query_number(request, WINHTTP_QUERY_CONTENT_LENGTH);
+        let length_ok = content_length.is_none_or(|len| (len as usize) <= AUDIO_MAX_BYTES);
+        if status_ok && length_ok {
+            let mut out: Vec<u8> = Vec::new();
+            let mut failed = false;
+            loop {
+                let mut avail = 0u32;
+                if WinHttpQueryDataAvailable(request, &mut avail) == 0 {
+                    // 查询可用字节失败是传输错误，不能当成正常结束（DW-007）。
+                    failed = true;
+                    break;
+                }
+                if avail == 0 {
+                    break;
+                }
+                let take = avail.min(65536);
+                let mut buf = vec![0u8; take as usize];
+                let mut read = 0u32;
+                if WinHttpReadData(
+                    request,
+                    buf.as_mut_ptr() as *mut core::ffi::c_void,
+                    take,
+                    &mut read,
+                ) == 0
+                    || read == 0
+                {
+                    failed = true;
+                    break;
+                }
+                out.extend_from_slice(&buf[..read as usize]);
+                if out.len() > AUDIO_MAX_BYTES {
+                    failed = true;
+                    break;
+                }
             }
-            let take = avail.min(65536);
-            let mut buf = vec![0u8; take as usize];
-            let mut read = 0u32;
-            if WinHttpReadData(
-                request,
-                buf.as_mut_ptr() as *mut core::ffi::c_void,
-                take,
-                &mut read,
-            ) == 0
-                || read == 0
-            {
-                break;
-            }
-            out.extend_from_slice(&buf[..read as usize]);
-            if out.len() > 2 * 1024 * 1024 {
-                out.clear();
-                break;
+            let complete = !failed
+                && !out.is_empty()
+                && content_length.is_none_or(|len| out.len() as u32 == len);
+            if complete {
+                body = Some(out);
             }
         }
     }
     WinHttpCloseHandle(request);
     WinHttpCloseHandle(connect);
     WinHttpCloseHandle(session);
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    body
 }
+
+const AUDIO_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 fn download_audio(word: &str, accent: i64) -> Option<Vec<u8>> {
     let name = normalized_word(word);
@@ -450,6 +500,46 @@ fn download_audio(word: &str, accent: i64) -> Option<Vec<u8>> {
     } else {
         None
     }
+}
+
+static AUDIO_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// 每次落盘使用唯一的临时文件名，避免预取线程与播放线程写同一份 `.part`（DW-014）。
+fn audio_tmp_path(path: &std::path::Path) -> std::path::PathBuf {
+    let seq = AUDIO_TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    let stem = path
+        .file_stem()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let ext = path
+        .extension()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_default();
+    path.with_file_name(format!("{stem}.{}.{seq}.{ext}.part", std::process::id()))
+}
+
+/// 先写唯一临时文件再原子改名，失败时清理临时文件。
+fn store_audio_cache(path: &std::path::Path, data: &[u8]) -> bool {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = audio_tmp_path(path);
+    if std::fs::write(&tmp, data).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+/// 缓存文件本身是否仍像一份合法音频（用于区分“文件损坏”与“一时播放失败”）。
+fn cache_file_valid(path: &std::path::Path, accent: i64) -> bool {
+    std::fs::read(path)
+        .map(|bytes| valid_audio(&bytes, accent))
+        .unwrap_or(false)
 }
 
 /// 用 Win32 MCI 播放缓存音频，零外部解码库。
@@ -486,13 +576,7 @@ fn prefetch_audio(word: &str, accent: i64) {
     let word = word.to_string();
     std::thread::spawn(move || {
         if let Some(data) = download_audio(&word, accent) {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let tmp = path.with_extension("part");
-            if std::fs::write(&tmp, &data).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+            let _ = store_audio_cache(&path, &data);
         }
         let mut set = AUDIO_PREFETCHING.lock().unwrap();
         if let Some(pos) = set.iter().position(|item| item == &key) {
@@ -545,23 +629,29 @@ fn speak(word: &str) {
         if let Some(path) = audio_cache_path(&word, accent) {
             if !path.exists() {
                 if let Some(data) = download_audio(&word, accent) {
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let tmp = path.with_extension("part");
-                    if std::fs::write(&tmp, &data).is_ok() {
-                        let _ = std::fs::rename(&tmp, &path);
-                    }
+                    let _ = store_audio_cache(&path, &data);
                 }
             }
             if path.exists() {
                 played = unsafe { play_mci(&path) };
+                if !played && !cache_file_valid(&path, accent) {
+                    // 确认缓存损坏才删除，下次播放会重新下载；缓存空间本身不设上限（决策 4）。
+                    let _ = std::fs::remove_file(&path);
+                }
             }
         }
         if !played {
             speak_sapi(&word);
         }
     });
+}
+
+const CLIPBOARD_MAX_UNITS: usize = 4096;
+
+/// 在给定 UTF-16 缓冲区里截取到第一个 NUL 为止的文本（DW-006 纯逻辑部分）。
+fn clipboard_text_from_units(units: &[u16]) -> String {
+    let len = units.iter().position(|&ch| ch == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..len])
 }
 
 unsafe fn read_clipboard_text() -> Option<String> {
@@ -572,16 +662,16 @@ unsafe fn read_clipboard_text() -> Option<String> {
     if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
         let handle = GetClipboardData(CF_UNICODETEXT);
         if !handle.is_null() {
-            let pointer = GlobalLock(handle) as *const u16;
-            if !pointer.is_null() {
-                let mut len = 0usize;
-                while *pointer.add(len) != 0 && len < 4096 {
-                    len += 1;
+            // 以实际分配长度为上限，避免不规范剪贴板数据造成越界读取（DW-006）。
+            let bytes = GlobalSize(handle);
+            if bytes >= 2 {
+                let max_units = (bytes / 2).min(CLIPBOARD_MAX_UNITS);
+                let pointer = GlobalLock(handle) as *const u16;
+                if !pointer.is_null() {
+                    let units = std::slice::from_raw_parts(pointer, max_units);
+                    text = Some(clipboard_text_from_units(units));
+                    GlobalUnlock(handle);
                 }
-                text = Some(String::from_utf16_lossy(std::slice::from_raw_parts(
-                    pointer, len,
-                )));
-                GlobalUnlock(handle);
             }
         }
     }
@@ -601,7 +691,9 @@ unsafe fn wait_modifiers_released() {
     }
 }
 
-/// 模拟 Ctrl+C 取得当前选中文本。会临时占用剪贴板（US-005 的第一版方案）。
+/// 模拟 Ctrl+C 取得当前选中文本。
+///
+/// 会覆盖用户现有剪贴板内容且不恢复（ADR-004 决策 1：剪贴板不恢复）。
 unsafe fn capture_selection() -> Option<String> {
     wait_modifiers_released();
 
@@ -685,17 +777,36 @@ fn data_dir() -> Option<std::path::PathBuf> {
     Some(exe.parent()?.join("data"))
 }
 
+/// 把一个候选数据库文件校验通过后才发布为正式备份（DW-009）。
+fn backup_file_valid(path: &std::path::Path) -> bool {
+    path.is_file() && matches!(verify_database_file(path), Ok(true))
+}
+
 /// 把当前数据库复制到 data\backups。保留最近 7 份自动备份，手动导出不受影响。
+///
+/// 先复制到 `.part` 临时文件并校验，成功后才原子改名为 `.db`（DW-009）。
 fn backup_now(tag: &str) -> Option<std::path::PathBuf> {
     let dir = data_dir()?;
     let database = dir.join("deskwords.db");
-    if !database.exists() {
+    if !database.is_file() {
         return None;
     }
     let backups = dir.join("backups");
     std::fs::create_dir_all(&backups).ok()?;
     let destination = backups.join(format!("deskwords-{tag}.db"));
-    std::fs::copy(&database, &destination).ok()?;
+    let part = backups.join(format!("deskwords-{tag}.db.part"));
+    if std::fs::copy(&database, &part).is_err() {
+        let _ = std::fs::remove_file(&part);
+        return None;
+    }
+    if !backup_file_valid(&part) {
+        let _ = std::fs::remove_file(&part);
+        return None;
+    }
+    if std::fs::rename(&part, &destination).is_err() {
+        let _ = std::fs::remove_file(&part);
+        return None;
+    }
     prune_backups(&backups);
     Some(destination)
 }
@@ -798,6 +909,20 @@ fn roots_text(details: &CardDetails) -> String {
     roots
 }
 
+/// 展开态允许的最大逻辑高度：卡片所在显示器工作区高度 − 24 px 安全边距（DW-010）。
+fn expanded_height_limit(work_height_px: i32, scale: i32) -> i32 {
+    (lpx_at(scale, work_height_px.max(1)) - 24).max(1)
+}
+
+unsafe fn card_work_area() -> RECT {
+    let hwnd = CARD_HWND.load(Ordering::SeqCst);
+    if hwnd != 0 {
+        window_work_area(hwnd as HWND)
+    } else {
+        primary_work_area()
+    }
+}
+
 unsafe fn compute_layout(card: Option<&WordCard>, details: &CardDetails) -> CardLayout {
     let dc = CreateCompatibleDC(null_mut());
     let spelling = card
@@ -845,9 +970,9 @@ unsafe fn compute_layout(card: Option<&WordCard>, details: &CardDetails) -> Card
     let collapsed_visible = total_lines.min(CARD_COLLAPSED_LINES_MAX);
     let collapsed_height = CARD_COLLAPSED_BASE_H + CARD_ROW_H * collapsed_visible as i32;
 
-    // 展开态按实际行数排布，但总高度不得超过工作区可用高度（留 24px 安全边距）
-    let work = primary_work_area();
-    let max_expanded_h = (lpx_at(scale_permille(), work.bottom - work.top) - 24).clamp(560, 1400);
+    // 展开态按实际行数排布，但总高度不得超过卡片所在显示器工作区可用高度（留 24px 安全边距）
+    let work = card_work_area();
+    let max_expanded_h = expanded_height_limit(work.bottom - work.top, scale_permille());
     let mut expanded_visible = total_lines.max(1);
     let (
         mut height,
@@ -883,6 +1008,10 @@ unsafe fn compute_layout(card: Option<&WordCard>, details: &CardDetails) -> Card
         }
         expanded_visible -= 1;
     }
+    // 最小布局仍高于工作区时也不允许越界：高度钳制在可用高度内（DW-010）。
+    if height > max_expanded_h {
+        height = max_expanded_h;
+    }
 
     DeleteDC(dc);
     CardLayout {
@@ -907,6 +1036,14 @@ unsafe fn compute_layout(card: Option<&WordCard>, details: &CardDetails) -> Card
         rule4,
         footer_y,
     }
+}
+
+/// 词书选择、每日额度变更或数据库恢复后，当日会话必须按新状态重建（DW-004）。
+fn invalidate_session_queue(ui: &mut Ui) {
+    ui.queue.clear();
+    ui.reinforced.clear();
+    ui.last_answer = None;
+    ui.queue_day = i64::MIN;
 }
 
 fn refresh(ui: &mut Ui) {
@@ -1432,6 +1569,10 @@ unsafe fn cached_font(slot: &AtomicIsize, height: i32, weight: i32, face: &str) 
         FF_DONTCARE as u32,
         face_w.as_ptr(),
     );
+    if font.is_null() {
+        // 创建失败不写入缓存，下次调用可重试；不缓存 NULL 避免把空句柄当成有效字体（DW-005）。
+        return font;
+    }
     slot.store(font as isize, Ordering::Relaxed);
     font
 }
@@ -2021,7 +2162,15 @@ fn card_width() -> i32 {
     CARD_WIDTH_LOGICAL.load(Ordering::SeqCst) as i32
 }
 
-fn reset_font_caches() {
+/// 清空前先释放旧句柄；只把槽位置 0 会让 GDI 字体对象随 DPI 切换累积泄漏（DW-005）。
+unsafe fn release_font_slot(slot: &AtomicIsize) {
+    let old = slot.swap(0, Ordering::SeqCst);
+    if old != 0 {
+        DeleteObject(old as HGDIOBJ);
+    }
+}
+
+unsafe fn reset_font_caches() {
     for slot in [
         &FONT_LABEL,
         &FONT_BTN,
@@ -2042,10 +2191,10 @@ fn reset_font_caches() {
         &FONT_DLG_PHON,
         &FONT_DLG_TRANS,
     ] {
-        slot.store(0, Ordering::SeqCst);
+        release_font_slot(slot);
     }
     for slot in &FONT_WORD_SLOTS {
-        slot.store(0, Ordering::SeqCst);
+        release_font_slot(slot);
     }
 }
 
@@ -2624,11 +2773,23 @@ unsafe fn answer(hwnd: HWND, grade: Grade) {
             let duplicate =
                 matches!(ui.last_answer, Some((id, ts)) if id == card.id && now - ts < 1000);
             if !duplicate {
-                if let Some(store) = ui.store.as_mut() {
-                    let today = today_days();
-                    if let Err(err) = store.answer(card.id, grade, today, now_secs()) {
-                        log(&format!("[db] answer failed: {err}"));
+                let today = today_days();
+                let saved = match ui.store.as_mut() {
+                    Some(store) => match store.answer(card.id, grade, today, now_secs()) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            log(&format!("[db] answer failed: {err}"));
+                            false
+                        }
+                    },
+                    None => {
+                        log("[db] answer skipped: store unavailable");
+                        false
                     }
+                };
+                if !saved {
+                    // 落库失败：保留当前卡片与队列，不推进、不记录 last_answer，用户可重试（DW-002）。
+                    return;
                 }
                 // 当日会话队列重排：与跨天 SM-2 解耦
                 ui.queue.pop_front();
@@ -3178,7 +3339,7 @@ unsafe fn settings_click(hwnd: HWND, x: i32, y: i32) {
             let tag = format!("manual-{}", now_secs());
             let message = match backup_now(&tag) {
                 Some(path) => format!("已导出：{}", path.display()),
-                None => "导出失败：找不到数据库".to_string(),
+                None => "导出失败：无法生成有效备份".to_string(),
             };
             settings_error(&message);
             InvalidateRect(hwnd, null(), 1);
@@ -3232,26 +3393,44 @@ unsafe fn settings_save(hwnd: HWND) {
         return;
     }
 
-    {
+    let update = SettingsUpdate {
+        enabled_books: ids,
+        daily_new_limit: limit,
+        hotkey_scheme: scheme,
+        opacity,
+        accent,
+    };
+    let saved = {
         let mut ui = UI.lock().unwrap();
-        if let Some(store) = ui.store.as_mut() {
-            if let Err(err) = store.set_enabled_books(&ids) {
-                log(&format!("[settings] save books failed: {err}"));
+        let outcome = ui
+            .store
+            .as_mut()
+            .map(|store| store.save_settings(&update).map_err(|err| err.to_string()));
+        match outcome {
+            Some(Ok(())) => {
+                // 词书/每日额度可能已变，当日队列必须按新设置重建（DW-004，决策 3）。
+                invalidate_session_queue(&mut ui);
+                refresh(&mut ui);
+                true
             }
-            if let Err(err) = store.set_daily_new_limit(limit) {
-                log(&format!("[settings] save limit failed: {err}"));
+            Some(Err(message)) => {
+                log(&format!("[settings] save failed: {message}"));
+                false
             }
-            if let Err(err) = store.set_setting("hotkey_scheme", &scheme.to_string()) {
-                log(&format!("[settings] save hotkey scheme failed: {err}"));
-            }
-            if let Err(err) = store.set_setting("opacity", &opacity.to_string()) {
-                log(&format!("[settings] save opacity failed: {err}"));
-            }
-            if let Err(err) = store.set_setting("accent", &accent.to_string()) {
-                log(&format!("[settings] save accent failed: {err}"));
+            None => {
+                log("[settings] save failed: store unavailable");
+                false
             }
         }
-        refresh(&mut ui);
+    };
+    if !saved {
+        // 事务已回滚：恢复运行期热键方案，保留设置窗口并显示非模态错误（DW-003）。
+        if card != 0 {
+            apply_hotkeys(card as HWND, previous);
+        }
+        settings_error("保存设置失败，已保留原设置");
+        InvalidateRect(hwnd, null(), 1);
+        return;
     }
     ACCENT.store(accent as isize, Ordering::SeqCst);
 
@@ -3329,34 +3508,70 @@ unsafe extern "system" fn settings_proc(
 const CUSTOM_BOOK_ID: &str = "custom";
 const CUSTOM_BOOK_NAME: &str = "生词本";
 
+const WM_APP_CAPTURE_DONE: u32 = WM_APP + 1;
+
+enum CaptureOutcome {
+    Found(WordCard),
+    NotInDictionary,
+    NoWord,
+}
+
+static CAPTURING: AtomicBool = AtomicBool::new(false);
+static CAPTURE_RESULT: Mutex<Option<CaptureOutcome>> = Mutex::new(None);
+
+/// 取词热键入口：剪贴板等待与查词放到后台线程，结果通过自定义消息回主线程（DW-008）。
 unsafe fn do_capture() {
-    let Some(text) = capture_selection() else {
-        log("[capture] no selection");
+    if CAPTURING.swap(true, Ordering::SeqCst) {
         return;
-    };
-    let Some(word) = normalize_selection(&text) else {
-        log("[capture] selection is not a single word");
+    }
+    let card = CARD_HWND.load(Ordering::SeqCst);
+    if card == 0 {
+        CAPTURING.store(false, Ordering::SeqCst);
         return;
-    };
-    let card = {
-        let ui = UI.lock().unwrap();
-        ui.store
-            .as_ref()
-            .and_then(|store| store.find_word(&word).ok().flatten())
-    };
-    match card {
-        Some(card) => {
+    }
+    std::thread::spawn(move || {
+        let outcome = (|| {
+            let text = unsafe { capture_selection() }?;
+            let word = normalize_selection(&text)?;
+            let found = {
+                let ui = UI.lock().unwrap();
+                ui.store
+                    .as_ref()
+                    .and_then(|store| store.find_word(&word).ok().flatten())
+            };
+            Some(match found {
+                Some(card) => CaptureOutcome::Found(card),
+                None => CaptureOutcome::NotInDictionary,
+            })
+        })();
+        let outcome = outcome.unwrap_or(CaptureOutcome::NoWord);
+        *CAPTURE_RESULT.lock().unwrap() = Some(outcome);
+        // 投递失败（卡片已销毁）时复位，避免取词入口被永久锁死。
+        if PostMessageW(card as HWND, WM_APP_CAPTURE_DONE, 0, 0) == 0 {
+            CAPTURING.store(false, Ordering::SeqCst);
+        }
+    });
+}
+
+/// 主线程处理取词结果（不记录用户选中的文本，DW-016）。
+unsafe fn finish_capture() {
+    CAPTURING.store(false, Ordering::SeqCst);
+    let outcome = CAPTURE_RESULT.lock().unwrap().take();
+    match outcome {
+        Some(CaptureOutcome::Found(card)) => {
             *LOOKUP.lock().unwrap() = Some(card);
             open_lookup();
         }
-        None => log(&format!("[capture] not in dictionary: {word}")),
+        Some(CaptureOutcome::NotInDictionary) => log("[capture] not in dictionary"),
+        Some(CaptureOutcome::NoWord) => log("[capture] no selection"),
+        None => {}
     }
 }
 
 unsafe fn add_lookup(hwnd: HWND) {
     let card = LOOKUP.lock().unwrap().clone();
     if let Some(card) = card {
-        log(&format!("[capture] add to custom book: {}", card.spelling));
+        log("[capture] add to custom book");
         let mut ui = UI.lock().unwrap();
         if let Some(store) = ui.store.as_mut() {
             if let Err(err) = store.add_to_book(card.id, CUSTOM_BOOK_ID, CUSTOM_BOOK_NAME) {
@@ -4123,46 +4338,120 @@ fn backup_files() -> Vec<BackupEntry> {
     items
 }
 
-unsafe fn restore_backup(file_name: &str) -> bool {
-    let Some(dir) = data_dir() else {
-        return false;
-    };
-    let source = dir.join("backups").join(file_name);
-    if !source.exists() {
-        log("[restore] backup file missing");
-        return false;
-    }
-    let database = dir.join("deskwords.db");
+/// 恢复失败原因：非模态显示在恢复窗口里，窗口保持打开（决策 5）。
+static RESTORE_ERROR: Mutex<Option<String>> = Mutex::new(None);
+static RESTORE_BUSY: AtomicBool = AtomicBool::new(false);
 
-    // 恢复前先给当前数据留一份快照。
-    let _ = backup_now(&format!("pre-restore-{}", now_secs()));
+fn clear_restore_error() {
+    *RESTORE_ERROR.lock().unwrap() = None;
+}
 
-    {
-        let mut ui = UI.lock().unwrap();
-        ui.store = None; // 关闭数据库连接，释放文件
-    }
+fn set_restore_error(message: &str) {
+    *RESTORE_ERROR.lock().unwrap() = Some(message.to_string());
+}
 
-    let restored = match std::fs::copy(&source, &database) {
-        Ok(_) => {
-            log(&format!("[restore] restored {file_name}"));
-            true
-        }
-        Err(err) => {
-            log(&format!("[restore] copy failed: {err}"));
-            false
-        }
-    };
-
-    {
-        let mut ui = UI.lock().unwrap();
-        ui.store = open_store();
-        refresh(&mut ui);
-    }
+unsafe fn refresh_card_window() {
     let card = CARD_HWND.load(Ordering::SeqCst);
     if card != 0 {
         InvalidateRect(card as HWND, null(), 1);
     }
-    restored
+}
+
+/// 阶段式恢复（DW-001，决策 5）：
+/// 校验源备份 → 生成并校验恢复前快照 → 复制到临时文件并校验 → 关闭连接
+/// → 原子替换 → 重开并校验；任一步失败都不覆盖当前库，重开失败则回滚快照。
+unsafe fn restore_backup(file_name: &str) -> bool {
+    let Some(dir) = data_dir() else {
+        set_restore_error("无法定位数据目录，现有数据未改动");
+        return false;
+    };
+    let source = dir.join("backups").join(file_name);
+    if !source.is_file() {
+        log("[restore] backup file missing");
+        set_restore_error("备份文件不存在，现有数据未改动");
+        return false;
+    }
+    // 阶段 1：恢复前先验证待恢复备份的完整性与结构兼容性。
+    if !backup_file_valid(&source) {
+        log("[restore] backup validation failed");
+        set_restore_error("备份文件已损坏或与当前版本不兼容，现有数据未改动");
+        return false;
+    }
+    // 阶段 2–3：恢复前快照必须成功且通过校验，否则禁止继续。
+    let Some(snapshot) = backup_now(&format!("pre-restore-{}", now_secs())) else {
+        log("[restore] pre-restore backup failed");
+        set_restore_error("恢复前备份当前数据失败，已中止恢复");
+        return false;
+    };
+    if !backup_file_valid(&snapshot) {
+        log("[restore] pre-restore backup validation failed");
+        let _ = std::fs::remove_file(&snapshot);
+        set_restore_error("恢复前备份校验失败，已中止恢复");
+        return false;
+    }
+    let database = dir.join("deskwords.db");
+    let staging = dir.join(format!("deskwords.db.restore-{}", std::process::id()));
+    // 阶段 4–5：复制到临时文件并再次校验，失败不触碰正式库。
+    if std::fs::copy(&source, &staging).is_err() {
+        log("[restore] staging copy failed");
+        let _ = std::fs::remove_file(&staging);
+        set_restore_error("无法写入临时恢复文件，现有数据未改动");
+        return false;
+    }
+    if !backup_file_valid(&staging) {
+        log("[restore] staged database validation failed");
+        let _ = std::fs::remove_file(&staging);
+        set_restore_error("备份文件校验失败，现有数据未改动");
+        return false;
+    }
+    // 阶段 6：关闭数据库连接，释放文件句柄。
+    {
+        let mut ui = UI.lock().unwrap();
+        ui.store = None;
+    }
+    // 阶段 7：同目录原子替换（rename 覆盖目标）。失败时原库未被改动。
+    if let Err(err) = std::fs::rename(&staging, &database) {
+        log(&format!("[restore] replace failed: {err}"));
+        let _ = std::fs::remove_file(&staging);
+        let mut ui = UI.lock().unwrap();
+        ui.store = open_store();
+        refresh(&mut ui);
+        drop(ui);
+        refresh_card_window();
+        set_restore_error("替换数据库失败，现有数据未改动");
+        return false;
+    }
+    // 阶段 8–9：重新打开并校验；失败则回滚到恢复前快照。
+    let mut ui = UI.lock().unwrap();
+    ui.store = open_store();
+    let reopened = match ui.store.as_ref() {
+        Some(store) => store.integrity_check().unwrap_or(false),
+        None => false,
+    };
+    if !reopened {
+        log("[restore] reopened database invalid, rolling back");
+        ui.store = None; // 先释放新连接，才能替换文件
+        let rolled_back = std::fs::rename(&snapshot, &database).is_ok()
+            || std::fs::copy(&snapshot, &database).is_ok();
+        ui.store = open_store();
+        refresh(&mut ui);
+        drop(ui);
+        refresh_card_window();
+        if rolled_back {
+            set_restore_error("恢复后的数据库无法打开，已回滚到恢复前数据");
+        } else {
+            set_restore_error("恢复失败且回滚未成功，请从 backups 目录手动恢复 pre-restore 备份");
+        }
+        return false;
+    }
+    // 阶段 10：成功。数据库整体换了一份，当日队列必须按新库重建（DW-004）。
+    invalidate_session_queue(&mut ui);
+    refresh(&mut ui);
+    drop(ui);
+    refresh_card_window();
+    clear_restore_error();
+    log(&format!("[restore] restored {file_name}"));
+    true
 }
 
 static RESTORE_FILES: Mutex<Vec<BackupEntry>> = Mutex::new(Vec::new());
@@ -4226,6 +4515,9 @@ unsafe fn restore_select(hwnd: HWND, index: i32) {
 }
 
 unsafe fn restore_selected_backup(hwnd: HWND) {
+    if RESTORE_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let index = RESTORE_SELECTED.load(Ordering::SeqCst).max(0) as usize;
     let name = RESTORE_FILES
         .lock()
@@ -4233,16 +4525,21 @@ unsafe fn restore_selected_backup(hwnd: HWND) {
         .get(index)
         .map(|entry| entry.name.clone());
     let Some(name) = name else {
+        RESTORE_BUSY.store(false, Ordering::SeqCst);
         return;
     };
     let restored = restore_backup(&name);
-    DestroyWindow(hwnd);
+    RESTORE_BUSY.store(false, Ordering::SeqCst);
     if restored {
+        DestroyWindow(hwnd);
         // 数据整体换了一份，设置窗口里的词书/额度已过期，直接关掉。
         let settings = SETTINGS_HWND.load(Ordering::SeqCst);
         if settings != 0 {
             DestroyWindow(settings as HWND);
         }
+    } else {
+        // 决策 5：恢复失败必须保留窗口并提示，不能关窗后静默失败。
+        InvalidateRect(hwnd, null(), 1);
     }
 }
 
@@ -4302,19 +4599,34 @@ unsafe fn draw_restore(hwnd: HWND) {
         },
         DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
     );
-    draw_text(
-        hdc,
-        small_font,
-        C_MUTED,
-        "恢复前会自动保存当前数据",
-        RECT {
-            left: 24,
-            top: 54,
-            right: rc.right - 24,
-            bottom: 76,
-        },
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-    );
+    match RESTORE_ERROR.lock().unwrap().as_deref() {
+        Some(message) => draw_text(
+            hdc,
+            small_font,
+            C_RED,
+            message,
+            RECT {
+                left: 24,
+                top: 54,
+                right: rc.right - 24,
+                bottom: 76,
+            },
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+        ),
+        None => draw_text(
+            hdc,
+            small_font,
+            C_MUTED,
+            "恢复前会自动保存当前数据",
+            RECT {
+                left: 24,
+                top: 54,
+                right: rc.right - 24,
+                bottom: 76,
+            },
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        ),
+    }
 
     let files = RESTORE_FILES.lock().unwrap();
     let count = files.len() as i32;
@@ -4563,6 +4875,7 @@ unsafe fn open_restore() {
         return;
     }
     let entries = backup_files();
+    clear_restore_error();
     let count = entries.len() as i32;
     if count == 0 {
         log("[restore] no backups found");
@@ -4866,6 +5179,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             handle_hotkey(hwnd, wparam as i32);
             0
         }
+        WM_APP_CAPTURE_DONE => {
+            finish_capture();
+            0
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = card_point(hwnd, lparam);
             let scale = window_scale(hwnd);
@@ -4970,6 +5287,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 );
                 reset_font_caches();
             }
+            // DPI 变了，按新缩放与所在显示器工作区重算布局（DW-010）。
+            {
+                let mut ui = UI.lock().unwrap();
+                refresh(&mut ui);
+            }
             let target_w = spx(card_width());
             let target_h = if EXPANDED.load(Ordering::SeqCst) != 0 {
                 spx(expanded_target())
@@ -4999,6 +5321,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 target_h,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            InvalidateRect(hwnd, null(), 1);
+            0
+        }
+        // 任务栏/分辨率变化但 DPI 不变时，同样重算布局并把窗口收回到工作区内（DW-010）。
+        WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
+            {
+                let mut ui = UI.lock().unwrap();
+                refresh(&mut ui);
+            }
+            let target_w = spx(card_width());
+            let target_h = if EXPANDED.load(Ordering::SeqCst) != 0 {
+                spx(expanded_target())
+            } else {
+                spx(collapsed_target())
+            };
+            let mut rect: RECT = zeroed();
+            if GetWindowRect(hwnd, &mut rect) != 0 {
+                let work = window_work_area(hwnd);
+                let x = rect
+                    .left
+                    .clamp(work.left, (work.right - target_w).max(work.left));
+                let top = rect
+                    .top
+                    .clamp(work.top, (work.bottom - target_h).max(work.top));
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    x,
+                    top,
+                    target_w,
+                    target_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             InvalidateRect(hwnd, null(), 1);
             0
         }
@@ -5130,6 +5486,8 @@ fn main() {
         if win_scale as i32 != scale_permille() {
             UI_SCALE.store(win_scale, Ordering::SeqCst);
             reset_font_caches();
+            let mut ui = UI.lock().unwrap();
+            refresh(&mut ui);
         }
         // 无条件校正一次物理尺寸：窗口创建时的建议位置/尺寸可能来自旧 DPI 或旧保存位置。
         let phys_w = spx(card_width());
@@ -5205,10 +5563,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        filter_concise_lines, footer_button_rects, inline_speaker_rect, parse_translation_lines,
-        shown_phonetic_text, topbar_icon_rects, valid_audio, word_tier, CARD_COLLAPSED_BASE_H,
-        CARD_COLLAPSED_LINES_MAX, CARD_ROW_H, CARD_WIDTH,
+        clipboard_text_from_units, expanded_height_limit, filter_concise_lines,
+        footer_button_rects, inline_speaker_rect, invalidate_session_queue,
+        parse_translation_lines, shown_phonetic_text, topbar_icon_rects, valid_audio, word_tier,
+        Ui, CARD_COLLAPSED_BASE_H, CARD_COLLAPSED_LINES_MAX, CARD_ROW_H, CARD_WIDTH,
+        CLIPBOARD_MAX_UNITS,
     };
+    use std::collections::VecDeque;
 
     #[test]
     fn parses_pos_prefixes_into_columns() {
@@ -5310,5 +5671,54 @@ mod tests {
         wav[8..12].copy_from_slice(b"WAVE");
         assert!(valid_audio(&wav, 1));
         assert!(!valid_audio(b"<html>404</html>", 0));
+    }
+
+    #[test]
+    fn clipboard_text_stops_at_nul_and_respects_buffer_bounds() {
+        // DW-006：缓冲区多大就读多大，遇到 NUL 截断，绝不越界
+        let units = [0x61u16, 0x62, 0x0, 0x63];
+        assert_eq!(clipboard_text_from_units(&units), "ab");
+        // 无终止符：按给定长度解码，不继续向后找
+        let unterminated = [0x78u16; CLIPBOARD_MAX_UNITS];
+        assert_eq!(
+            clipboard_text_from_units(&unterminated).chars().count(),
+            CLIPBOARD_MAX_UNITS
+        );
+        assert_eq!(clipboard_text_from_units(&[]), "");
+        assert_eq!(clipboard_text_from_units(&[0u16]), "");
+    }
+
+    #[test]
+    fn expanded_height_limit_uses_actual_work_area_without_floor() {
+        // DW-010：小工作区不得被 560 逻辑 px 的下限顶穿
+        assert_eq!(expanded_height_limit(1080, 1500), 696);
+        assert_eq!(expanded_height_limit(720, 1500), 456);
+        assert!(expanded_height_limit(720, 1500) < 560);
+        assert_eq!(expanded_height_limit(0, 1000), 1);
+    }
+
+    #[test]
+    fn session_queue_invalidation_clears_session_state() {
+        // DW-004 / 决策 3：设置变化与恢复后必须按当前数据库重建当日队列
+        let mut ui = Ui {
+            store: None,
+            card: None,
+            details: None,
+            layout: None,
+            due: 0,
+            daily_done: 0,
+            daily_limit: 20,
+            streak: 0,
+            last_answer: Some((1, 12345)),
+            queue: VecDeque::from(vec![1, 2, 3]),
+            reinforced: vec![2],
+            queue_day: 20_000,
+        };
+        let old_day = ui.queue_day;
+        invalidate_session_queue(&mut ui);
+        assert!(ui.queue.is_empty());
+        assert!(ui.reinforced.is_empty());
+        assert!(ui.last_answer.is_none());
+        assert_ne!(ui.queue_day, old_day);
     }
 }
