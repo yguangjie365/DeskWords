@@ -21,7 +21,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    GetLastError, ERROR_ALREADY_EXISTS, FILETIME, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
+    SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
@@ -764,6 +765,13 @@ fn wide(text: &str) -> Vec<u16> {
     let mut v: Vec<u16> = text.encode_utf16().collect();
     v.push(0);
     v
+}
+
+/// 从 exe 内嵌资源加载应用图标（build.rs 写入的资源 ID 为 1）；资源缺失时返回空句柄。
+/// `1 as *const u16` 是 Win32 `MAKEINTRESOURCEW(1)` 的资源 ID 编码，clippy 会误判为悬挂指针。
+#[allow(clippy::manual_dangling_ptr)]
+unsafe fn load_app_icon(instance: HINSTANCE) -> HICON {
+    LoadIconW(instance, 1 as *const u16)
 }
 
 fn open_store() -> Option<Store> {
@@ -4156,6 +4164,8 @@ unsafe fn open_lookup() {
     wc.lpfnWndProc = Some(lookup_proc);
     wc.hInstance = instance;
     wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+    let icon = load_app_icon(instance);
+    wc.hIcon = icon;
     wc.lpszClassName = class.as_ptr();
     let _ = RegisterClassW(&wc);
 
@@ -4535,6 +4545,8 @@ unsafe fn open_stats() {
     wc.lpfnWndProc = Some(stats_proc);
     wc.hInstance = instance;
     wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+    let icon = load_app_icon(instance);
+    wc.hIcon = icon;
     wc.lpszClassName = class.as_ptr();
     let _ = RegisterClassW(&wc);
 
@@ -5219,6 +5231,8 @@ unsafe fn open_restore() {
     wc.lpfnWndProc = Some(restore_proc);
     wc.hInstance = instance;
     wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+    let icon = load_app_icon(instance);
+    wc.hIcon = icon;
     wc.lpszClassName = class.as_ptr();
     let _ = RegisterClassW(&wc);
 
@@ -5308,6 +5322,8 @@ unsafe fn open_settings() {
     wc.lpfnWndProc = Some(settings_proc);
     wc.hInstance = instance;
     wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+    let icon = load_app_icon(instance);
+    wc.hIcon = icon;
     wc.lpszClassName = class.as_ptr();
     let _ = RegisterClassW(&wc);
 
@@ -5746,6 +5762,8 @@ fn main() {
         wc.lpfnWndProc = Some(wndproc);
         wc.hInstance = hinstance;
         wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+        let icon = load_app_icon(hinstance);
+        wc.hIcon = icon;
         wc.lpszClassName = class_name.as_ptr();
         if RegisterClassW(&wc) == 0 {
             log(&format!("[exit] RegisterClassW failed: {}", GetLastError()));
