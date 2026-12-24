@@ -61,7 +61,7 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     keybd_event, GetAsyncKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent,
-    UnregisterHotKey, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE,
+    UnregisterHotKey, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE,
     TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::UI::Shell::{
@@ -74,6 +74,30 @@ const HK_KNOW: i32 = 1;
 const HK_FUZZY: i32 = 2;
 const HK_QUIT: i32 = 3;
 const HK_CAPTURE: i32 = 4;
+
+/// 可用快捷键方案：(存储值, 展示标签, 设置页按钮宽)。
+/// `Ctrl+Alt+Shift`（旧值 1）已下线，历史值统一回落到 0。
+const HOTKEY_SCHEMES: [(i64, &str, i32); 2] = [(0, "Ctrl+Alt", 88), (2, "F6–F10", 76)];
+
+/// 规范化热键方案：仅保留 2 = F6–F10，其余（含已下线的 1）一律按 0 = Ctrl+Alt。
+fn normalize_hotkey_scheme(value: i64) -> i64 {
+    if value == 2 {
+        2
+    } else {
+        0
+    }
+}
+
+/// 方案 → (修饰键, 5 个虚拟键码)，顺序对应 [不认识, 认识, 模糊, 取词, 退出]。
+fn hotkey_binding(scheme: i64) -> (u32, [u32; 5]) {
+    match normalize_hotkey_scheme(scheme) {
+        2 => (MOD_NOREPEAT, [0x75, 0x76, 0x77, 0x78, 0x79]), // F6 F7 F8 F9 F10
+        _ => (
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            ['U' as u32, 'K' as u32, 'F' as u32, 'C' as u32, 'Q' as u32],
+        ),
+    }
+}
 
 const CF_UNICODETEXT: u32 = 13;
 const VK_CONTROL_BYTE: u8 = 0x11;
@@ -123,26 +147,26 @@ struct CardLayout {
 impl CardLayout {
     fn fallback() -> Self {
         Self {
-            height: 768,
+            height: 780,
             collapsed_height: CARD_COLLAPSED_BASE_H + 3 * CARD_ROW_H,
             collapsed_visible: 3,
             expanded_visible: 3,
-            rule1: 336,
-            def_label: 346,
-            def_y: 370,
+            rule1: 300,
+            def_label: 310,
+            def_y: 334,
             def_h: 104,
-            rule2: 490,
-            roots_label: 498,
-            roots_y: 522,
+            rule2: 454,
+            roots_label: 462,
+            roots_y: 486,
             roots_h: 26,
-            rule3: 564,
-            ex_label: 572,
-            ex1_y: 596,
+            rule3: 528,
+            ex_label: 536,
+            ex1_y: 560,
             ex1_h: 26,
-            ex1_zh_y: 626,
+            ex1_zh_y: 590,
             ex1_zh_h: 26,
-            rule4: 668,
-            footer_y: 684,
+            rule4: 632,
+            footer_y: 696,
         }
     }
 }
@@ -209,11 +233,18 @@ const CARD_WIDTH: i32 = 600;
 const CARD_COLLAPSED_LINES_MAX: usize = 5;
 /// 释义行距（2026-12-25 批注：由 32 调至 36，行间更透气）。
 const CARD_ROW_H: i32 = 36;
-/// 收起态动态高度基线：36 + 76 + 8 + 32 + 16 + 36 = 204，再加 36 × 释义行数
-const CARD_COLLAPSED_BASE_H: i32 = 204;
 const CARD_TOP_PAD: i32 = 36;
 const CARD_PAD: i32 = 40;
 const CARD_WORD_LINE_H: i32 = 76;
+/// 词头到释义首行的固定偏移：76 + 8 + 32 + 16 = 132（双态一致，避免展开时词头/释义上跳）。
+const CARD_TRANS_OFFSET: i32 = CARD_WORD_LINE_H + 8 + 32 + 16;
+/// 释义区起点 y = 36 + 132 = 168。
+const CARD_TRANS_Y: i32 = CARD_TOP_PAD + CARD_TRANS_OFFSET;
+/// 收起态动态高度基线：36 + 76 + 8 + 32 + 16 + 36 = 204，再加 36 × 释义行数
+const CARD_COLLAPSED_BASE_H: i32 = CARD_TRANS_Y + CARD_ROW_H;
+/// 展开态底部工具行高（进度/连续天数 + 统计/设置入口）与到作答按钮的间距。
+const FOOTER_META_H: i32 = 36;
+const FOOTER_META_GAP: i32 = 12;
 const CARD_WORD_SIZE_MAX: i32 = 70;
 const CARD_WORD_SIZE_MIN: i32 = 46;
 const CARD_INLINE_SPEAKER: i32 = 32;
@@ -1074,7 +1105,7 @@ unsafe fn compute_layout(card: Option<&WordCard>, details: &CardDetails) -> Card
         mut footer_y,
     );
     loop {
-        rule1 = 216 + CARD_ROW_H * expanded_visible as i32 + 24;
+        rule1 = CARD_TRANS_Y + CARD_ROW_H * expanded_visible as i32 + 24;
         def_label = rule1 + 10;
         def_y = def_label + 24;
         rule2 = def_y + def_h + 16;
@@ -1085,7 +1116,8 @@ unsafe fn compute_layout(card: Option<&WordCard>, details: &CardDetails) -> Card
         ex1_y = ex_label + 24;
         ex1_zh_y = ex1_y + ex1_h + 4;
         rule4 = ex1_zh_y + ex1_zh_h.max(26) + 16;
-        footer_y = rule4 + 16;
+        // 详情末尾 → 16 → 底部工具行（36）→ 12 → 作答按钮（48）→ 底部留白 36。
+        footer_y = rule4 + 16 + FOOTER_META_H + FOOTER_META_GAP;
         height = footer_y + 48 + CARD_TOP_PAD;
         if height <= max_expanded_h || expanded_visible <= 1 {
             break;
@@ -1950,13 +1982,13 @@ unsafe fn inline_speaker_rect_for(hdc: HDC, shown_phonetic: &str, phon_y: i32) -
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TopIcon {
+enum FooterIcon {
     Stats,
     Settings,
 }
 
-/// 展开态顶栏右侧 [统计, 设置] 图标热区（36×36，间距 12），绘制与命中共用。
-fn topbar_icon_rects(content_right: i32, top: i32) -> [RECT; 2] {
+/// 展开态底部工具行右侧 [统计, 设置] 图标热区（36×36，间距 12），绘制与命中共用。
+fn footer_icon_rects(content_right: i32, top: i32) -> [RECT; 2] {
     let settings = RECT {
         left: content_right - 36,
         top,
@@ -1970,6 +2002,11 @@ fn topbar_icon_rects(content_right: i32, top: i32) -> [RECT; 2] {
         bottom: top + 36,
     };
     [stats, settings]
+}
+
+/// 底部工具行顶部：作答按钮顶边向上让出工具行高度与 12px 间距。
+fn footer_meta_top(footer_top: i32) -> i32 {
+    footer_top - FOOTER_META_H - FOOTER_META_GAP
 }
 
 /// v3 §6.2：展开态纯作答三态底栏 [不认识, 模糊, 认识]，等宽且右边缘严格对齐。
@@ -2116,8 +2153,8 @@ unsafe fn draw_speaker_in(hdc: HDC, button: RECT, color: u32, bg: u32) {
     DeleteDC(src_dc);
 }
 
-/// 顶栏 4× 超采样图标：统计（柱状图）/ 设置（滑杆），与喇叭图标同一抗锯齿口径。
-unsafe fn draw_topbar_icon(hdc: HDC, rect: RECT, kind: TopIcon, color: u32, bg: u32) {
+/// 底部工具行 4× 超采样图标：统计（柱状图）/ 设置（滑杆），与喇叭图标同一抗锯齿口径。
+unsafe fn draw_footer_icon(hdc: HDC, rect: RECT, kind: FooterIcon, color: u32, bg: u32) {
     const SS: i32 = 4;
     const CANVAS: i32 = 24;
     let bw = rect.right - rect.left;
@@ -2148,7 +2185,7 @@ unsafe fn draw_topbar_icon(hdc: HDC, rect: RECT, kind: TopIcon, color: u32, bg: 
     let old_brush = SelectObject(src_dc, brush as HGDIOBJ);
     let old_pen = SelectObject(src_dc, GetStockObject(NULL_PEN));
     match kind {
-        TopIcon::Stats => {
+        FooterIcon::Stats => {
             for (x, y) in [(4.0, 13.0), (10.0, 8.0), (16.0, 4.0)] {
                 fill_rect(
                     src_dc,
@@ -2172,7 +2209,7 @@ unsafe fn draw_topbar_icon(hdc: HDC, rect: RECT, kind: TopIcon, color: u32, bg: 
                 color,
             );
         }
-        TopIcon::Settings => {
+        FooterIcon::Settings => {
             for (y, knob_x) in [(5.0, 8.0), (12.0, 17.0), (19.0, 11.0)] {
                 fill_rect(
                     src_dc,
@@ -2671,8 +2708,7 @@ unsafe fn paint(hwnd: HWND) {
     let pad = CARD_PAD;
     let content_right = w - pad;
     let answer_fade = 1.0 - (ANSWER_OFFSET.load(Ordering::SeqCst) as f32 / 80.0) * 0.55;
-    // 分层显现：顶栏较早 → 详情/词根稍后（轻微上移 8px）→ 作答按钮最后（上移 6px）（动画复审）。
-    let top_p = reveal_progress(t, 0.0, 0.45) * answer_fade;
+    // 分层显现：详情/词根稍后（轻微上移 8px）→ 底部工具行与作答按钮最后（上移 6px）（动画复审）。
     let detail_p = reveal_progress(t, 0.25, 0.72) * answer_fade;
     let footer_p = reveal_progress(t, 0.55, 0.95) * answer_fade;
     let detail_dy = reveal_offset(t, 0.25, 0.72, 8);
@@ -2694,8 +2730,9 @@ unsafe fn paint(hwnd: HWND) {
             ui.streak,
         )
     };
-    // 作答区贴当前窗口底边并随展开高度下移，避免动画早期按钮落到窗口外再突然出现。
+    // 底部工具行与作答区贴当前窗口底边并随展开高度下移，避免动画早期落到窗口外再突然出现。
     let footer_top = footer_top_for_window(layout.footer_y, rc.bottom, footer_dy);
+    let meta_top = footer_meta_top(footer_top);
 
     let phon = cached_font(&FONT_CARD_PHON, -22, 500, "Segoe UI");
     let small = cached_font(&FONT_CARD_SMALL, -15, 500, "Microsoft YaHei UI");
@@ -2710,56 +2747,10 @@ unsafe fn paint(hwnd: HWND) {
         .map(|card| !card.phonetic.trim().is_empty())
         .unwrap_or(false);
     let slide = ANSWER_OFFSET.load(Ordering::SeqCst) as i32 / 10;
-    let shift = (48.0 * t).round() as i32;
-    let word_y = CARD_TOP_PAD + shift + slide;
+    // 词头与释义起点在双态保持同一 y：展开只向下追加内容，消除切换时的整块上跳（2026-12-25 修订）。
+    let word_y = CARD_TOP_PAD + slide;
     let phon_y = word_y + 84;
-    let trans_y = word_y + 132;
-
-    if top_p > 0.02 {
-        let top_color = blend(C_BG, C_MUTED, top_p);
-        draw_text(
-            hdc,
-            small,
-            top_color,
-            &format!("进度 {done} / {limit}"),
-            RECT {
-                left: pad,
-                top: 28,
-                right: pad + 110,
-                bottom: 60,
-            },
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-        );
-        if streak > 0 {
-            fill_rect(
-                hdc,
-                RECT {
-                    left: pad + 116,
-                    top: 40,
-                    right: pad + 124,
-                    bottom: 48,
-                },
-                blend(C_BG, C_COPPER, top_p),
-            );
-            draw_text(
-                hdc,
-                small,
-                top_color,
-                &format!("连续 {streak} 天"),
-                RECT {
-                    left: pad + 132,
-                    top: 28,
-                    right: pad + 240,
-                    bottom: 60,
-                },
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-            );
-        }
-        let [stats_rect, settings_rect] = topbar_icon_rects(content_right, 26);
-        let icon_color = blend(C_BG, C_MUTED, top_p);
-        draw_topbar_icon(hdc, stats_rect, TopIcon::Stats, icon_color, C_BG);
-        draw_topbar_icon(hdc, settings_rect, TopIcon::Settings, icon_color, C_BG);
-    }
+    let trans_y = word_y + CARD_TRANS_OFFSET;
 
     let (spelling, phonetic, translation) = match &card {
         Some(card) => (
@@ -2890,9 +2881,9 @@ unsafe fn paint(hwnd: HWND) {
     }
 
     if detail_p > 0.02 {
-        // 窗口高度受工作区限制时，内容区裁剪到作答区上方，避免正文与按钮重叠（DW-010 复审）。
+        // 窗口高度受工作区限制时，内容区裁剪到底部工具行上方，避免正文与工具行/按钮重叠（DW-010 复审）。
         let saved_dc = SaveDC(hdc);
-        IntersectClipRect(hdc, 0, 0, rc.right, footer_top.saturating_sub(4).max(0));
+        IntersectClipRect(hdc, 0, 0, rc.right, meta_top.saturating_sub(4).max(0));
         if detail_dy > 0 {
             // 详情整体从下方 8px 内滑入；RestoreDC 会一并恢复视口原点。
             SetViewportOrgEx(hdc, 0, spx(detail_dy), null_mut());
@@ -3072,6 +3063,49 @@ unsafe fn paint(hwnd: HWND) {
     }
 
     if footer_p > 0.02 {
+        // 底部工具行：进度/连续天数在左，统计/设置入口在右；与作答按钮同层渐显并随底边移动。
+        let meta_color = blend(C_BG, C_MUTED, footer_p);
+        draw_text(
+            hdc,
+            small,
+            meta_color,
+            &format!("进度 {done} / {limit}"),
+            RECT {
+                left: pad,
+                top: meta_top + 2,
+                right: pad + 110,
+                bottom: meta_top + 34,
+            },
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        if streak > 0 {
+            fill_rect(
+                hdc,
+                RECT {
+                    left: pad + 116,
+                    top: meta_top + 14,
+                    right: pad + 124,
+                    bottom: meta_top + 22,
+                },
+                blend(C_BG, C_COPPER, footer_p),
+            );
+            draw_text(
+                hdc,
+                small,
+                meta_color,
+                &format!("连续 {streak} 天"),
+                RECT {
+                    left: pad + 132,
+                    top: meta_top + 2,
+                    right: pad + 240,
+                    bottom: meta_top + 34,
+                },
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+        }
+        let [stats_rect, settings_rect] = footer_icon_rects(content_right, meta_top);
+        draw_footer_icon(hdc, stats_rect, FooterIcon::Stats, meta_color, C_BG);
+        draw_footer_icon(hdc, settings_rect, FooterIcon::Settings, meta_color, C_BG);
         // v3 纯作答三态：不认识 / 模糊 / 认识，左→右掌握度递增；最后出现并上移 6px 收敛。
         let [b1, b2, b3] = footer_button_rects(pad, content_right, footer_top);
         draw_card_button(
@@ -3384,18 +3418,15 @@ unsafe fn draw_settings(hwnd: HWND) {
         },
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
     );
-    let schemes = ["Ctrl+Alt", "Ctrl+Alt+Shift", "F6–F10"];
-    let scheme_widths = [88, 120, 76];
     let mut sx = 140;
-    for (index, label) in schemes.iter().enumerate() {
-        let width = scheme_widths[index];
+    for (value, label, width) in HOTKEY_SCHEMES {
         let rect = RECT {
             left: sx,
             top: scheme_y,
             right: sx + width,
             bottom: scheme_y + 30,
         };
-        let selected = view.scheme == index as i64;
+        let selected = normalize_hotkey_scheme(view.scheme) == value;
         draw_button(
             hdc,
             rect,
@@ -3631,12 +3662,11 @@ unsafe fn settings_click(hwnd: HWND, x: i32, y: i32) {
     }
 
     if y >= scheme_y && y < scheme_y + 30 {
-        let widths = [88, 120, 76];
         let mut sx = 140;
-        for (index, width) in widths.iter().enumerate() {
+        for (value, _, width) in HOTKEY_SCHEMES {
             if (sx..sx + width).contains(&x) {
                 if let Some(view) = SETTINGS_VIEW.lock().unwrap().as_mut() {
-                    view.scheme = index as i64;
+                    view.scheme = value;
                 }
                 InvalidateRect(hwnd, null(), 1);
                 return;
@@ -3718,6 +3748,7 @@ unsafe fn settings_save(hwnd: HWND) {
             view.opacity,
         )
     };
+    let scheme = normalize_hotkey_scheme(scheme);
     if ids.is_empty() {
         settings_error("至少选择一本词书");
         InvalidateRect(hwnd, null(), 1);
@@ -3730,6 +3761,7 @@ unsafe fn settings_save(hwnd: HWND) {
             .as_ref()
             .and_then(|store| store.setting("hotkey_scheme").ok().flatten())
             .and_then(|value| value.parse::<i64>().ok())
+            .map(normalize_hotkey_scheme)
             .unwrap_or(0)
     };
     let card = CARD_HWND.load(Ordering::SeqCst);
@@ -5312,6 +5344,7 @@ unsafe fn open_settings() {
                     .ok()
                     .flatten()
                     .and_then(|value| value.parse::<i64>().ok())
+                    .map(normalize_hotkey_scheme)
                     .unwrap_or(0),
                 store
                     .setting("accent")
@@ -5416,26 +5449,17 @@ unsafe fn register_hotkey(hwnd: HWND, id: i32, vk: u32, label: &str, mods: u32) 
     }
 }
 
-/// 0 = Ctrl+Alt，1 = Ctrl+Alt+Shift，2 = F7–F10。
+/// 0 = Ctrl+Alt，2 = F6–F10；旧方案 `Ctrl+Alt+Shift`（值 1）已下线，历史值按 0 处理。
 ///
 /// 避开输入法惯用的 Ctrl+Shift / Alt+Shift，以及被系统占用的 Win 组合。
 unsafe fn apply_hotkeys(hwnd: HWND, scheme: i64) -> bool {
+    let scheme = normalize_hotkey_scheme(scheme);
     log(&format!("[hotkey] applying scheme {scheme}"));
     for id in [HK_UNKNOWN, HK_KNOW, HK_FUZZY, HK_CAPTURE, HK_QUIT] {
         UnregisterHotKey(hwnd, id);
     }
 
-    let (mods, keys): (u32, [u32; 5]) = match scheme {
-        1 => (
-            MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
-            ['U' as u32, 'K' as u32, 'F' as u32, 'C' as u32, 'Q' as u32],
-        ),
-        2 => (MOD_NOREPEAT, [0x75, 0x76, 0x77, 0x78, 0x79]), // F6 F7 F8 F9 F10
-        _ => (
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            ['U' as u32, 'K' as u32, 'F' as u32, 'C' as u32, 'Q' as u32],
-        ),
-    };
+    let (mods, keys) = hotkey_binding(scheme);
 
     let labels = ["不认识", "认识", "模糊", "取词", "退出"];
     let ids = [HK_UNKNOWN, HK_KNOW, HK_FUZZY, HK_CAPTURE, HK_QUIT];
@@ -5564,12 +5588,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             let expanded =
                 EXPANDED.load(Ordering::SeqCst) != 0 && EXPAND_ANIM.load(Ordering::SeqCst) >= 995;
-            let footer_top = FOOTER_Y.load(Ordering::SeqCst) as i32;
+            // 与 paint 同源：定格态的作答按钮顶边（小工作区钳制后仍对齐）
+            let footer_top =
+                footer_top_for_window(FOOTER_Y.load(Ordering::SeqCst) as i32, rc.bottom, 0);
             let pad = CARD_PAD;
             let content_right = rc.right - pad;
             let mut handled = false;
             let dc = GetDC(hwnd);
-            let phon_y = (CARD_TOP_PAD + (48.0 * anim_expanded()).round() as i32) + 84;
+            // 词头双态同 y（不再随展开下移 48px），音标行 y 固定为 36 + 84。
+            let phon_y = CARD_TOP_PAD + 84;
             let shown_phonetic = {
                 let ui = UI.lock().unwrap();
                 shown_phonetic_text(
@@ -5587,7 +5614,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 trigger_speak_press(hwnd);
                 handled = true;
             } else if expanded {
-                let [stats_rect, settings_rect] = topbar_icon_rects(content_right, 26);
+                let meta_top = footer_meta_top(footer_top);
+                let [stats_rect, settings_rect] = footer_icon_rects(content_right, meta_top);
                 let in_rect = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
                 if in_rect(stats_rect) {
                     open_stats();
@@ -5890,6 +5918,7 @@ fn main() {
                 .as_ref()
                 .and_then(|store| store.setting("hotkey_scheme").ok().flatten())
                 .and_then(|value| value.parse::<i64>().ok())
+                .map(normalize_hotkey_scheme)
                 .unwrap_or(0)
         };
         if !apply_hotkeys(hwnd, scheme) {
@@ -5931,14 +5960,43 @@ mod tests {
     use super::{
         anim_now_ms, audio_extension, clipboard_text_from_units, ellipsis_alpha,
         expand_frame_geometry, expanded_height_limit, filter_concise_lines, fit_footer_into_height,
-        footer_button_rects, footer_top_for_window, inline_speaker_rect, invalidate_session_queue,
+        footer_button_rects, footer_icon_rects, footer_meta_top, footer_top_for_window,
+        hotkey_binding, inline_speaker_rect, invalidate_session_queue, normalize_hotkey_scheme,
         now_secs, opacity_from_setting, parse_translation_lines, reconcile_session_queue,
         replace_database_from, reveal_offset, reveal_progress, should_reselect_anchor,
-        shown_phonetic_text, spring_step, today_days, topbar_icon_rects, translation_row_alpha,
-        word_tier, Ui, CARD_COLLAPSED_BASE_H, CARD_COLLAPSED_LINES_MAX, CARD_ROW_H, CARD_TOP_PAD,
-        CARD_WIDTH, CLIPBOARD_MAX_UNITS, RECT,
+        shown_phonetic_text, spring_step, today_days, translation_row_alpha, word_tier, Ui,
+        CARD_COLLAPSED_BASE_H, CARD_COLLAPSED_LINES_MAX, CARD_ROW_H, CARD_TOP_PAD,
+        CARD_TRANS_OFFSET, CARD_TRANS_Y, CARD_WIDTH, CLIPBOARD_MAX_UNITS, FOOTER_META_GAP,
+        FOOTER_META_H, HOTKEY_SCHEMES, RECT,
     };
     use std::collections::VecDeque;
+
+    #[test]
+    fn hotkey_schemes_keep_ctrl_alt_and_f6_only() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
+        // 仅保留两套方案：已下线的 Ctrl+Alt+Shift（旧值 1）回落为默认 Ctrl+Alt
+        assert_eq!(HOTKEY_SCHEMES.len(), 2);
+        assert_eq!(HOTKEY_SCHEMES[0], (0, "Ctrl+Alt", 88));
+        assert_eq!(HOTKEY_SCHEMES[1], (2, "F6–F10", 76));
+        assert_eq!(normalize_hotkey_scheme(0), 0);
+        assert_eq!(normalize_hotkey_scheme(1), 0);
+        assert_eq!(normalize_hotkey_scheme(2), 2);
+        assert_eq!(normalize_hotkey_scheme(7), 0);
+
+        let ctrl_alt = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+        assert_eq!(
+            hotkey_binding(0),
+            (
+                ctrl_alt,
+                ['U' as u32, 'K' as u32, 'F' as u32, 'C' as u32, 'Q' as u32]
+            )
+        );
+        assert_eq!(hotkey_binding(1), hotkey_binding(0));
+        assert_eq!(
+            hotkey_binding(2),
+            (MOD_NOREPEAT, [0x75, 0x76, 0x77, 0x78, 0x79])
+        );
+    }
 
     #[test]
     fn parses_pos_prefixes_into_columns() {
@@ -5999,18 +6057,37 @@ mod tests {
     }
 
     #[test]
-    fn topbar_icon_rects_are_aligned_within_content() {
-        let [stats, settings] = topbar_icon_rects(440, 28);
+    fn footer_icon_rects_are_aligned_within_content() {
+        let [stats, settings] = footer_icon_rects(440, 852);
         assert_eq!(
             (stats.left, stats.top, stats.right, stats.bottom),
-            (356, 28, 392, 64)
+            (356, 852, 392, 888)
         );
         assert_eq!(
             (settings.left, settings.top, settings.right, settings.bottom),
-            (404, 28, 440, 64)
+            (404, 852, 440, 888)
         );
         assert_eq!(settings.left - stats.right, 12);
         assert_eq!(settings.right, 440);
+    }
+
+    #[test]
+    fn footer_meta_row_sits_above_answers_and_word_does_not_shift() {
+        // 词头/音标/释义双态同 y：展开只向下追加详情与底部工具行，不产生整块上跳
+        assert_eq!(CARD_TRANS_OFFSET, 132);
+        assert_eq!(CARD_TRANS_Y, 168);
+        assert_eq!(CARD_COLLAPSED_BASE_H, 204);
+        assert_eq!(CARD_TOP_PAD, 36);
+        // 底部工具行（36 高）位于作答按钮上方 12px，按钮仍贴卡片底部留白 36
+        assert_eq!(FOOTER_META_H, 36);
+        assert_eq!(FOOTER_META_GAP, 12);
+        let button_top = 900;
+        let meta_top = footer_meta_top(button_top);
+        assert_eq!(meta_top, 852);
+        let [stats, settings] = footer_icon_rects(440, meta_top);
+        assert_eq!(stats.bottom - stats.top, FOOTER_META_H);
+        assert_eq!(button_top - settings.bottom, FOOTER_META_GAP);
+        assert_eq!(button_top + 48 + CARD_TOP_PAD, 984);
     }
 
     #[test]
@@ -6330,10 +6407,10 @@ mod tests {
     }
 
     #[test]
-    fn staged_reveal_orders_top_details_footer() {
-        // P1：顶栏 → 详情 → 作答按钮依次显现，位移最终收敛为 0
-        assert!(reveal_progress(0.2, 0.0, 0.45) > reveal_progress(0.2, 0.25, 0.72));
+    fn staged_reveal_orders_details_then_bottom_group() {
+        // 顶部内容双态原地不动，不再有顶栏提前层：详情先显现 → 底部工具行与作答按钮最后显现
         assert_eq!(reveal_progress(0.2, 0.25, 0.72), 0.0);
+        assert_eq!(reveal_progress(0.4, 0.55, 0.95), 0.0);
         assert!(reveal_progress(0.5, 0.25, 0.72) > reveal_progress(0.5, 0.55, 0.95));
         assert_eq!(reveal_progress(1.0, 0.55, 0.95), 1.0);
         assert_eq!(reveal_offset(1.0, 0.25, 0.72, 8), 0);

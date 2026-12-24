@@ -1605,7 +1605,7 @@ mod tests {
         let update = SettingsUpdate {
             enabled_books: vec!["cet6".to_string()],
             daily_new_limit: 30,
-            hotkey_scheme: 1,
+            hotkey_scheme: 2,
             opacity: 85,
             accent: 1,
         };
@@ -1614,7 +1614,7 @@ mod tests {
         assert_eq!(store.daily_new_limit().unwrap(), 30);
         assert_eq!(
             store.setting("hotkey_scheme").unwrap().as_deref(),
-            Some("1")
+            Some("2")
         );
         assert_eq!(store.setting("opacity").unwrap().as_deref(), Some("85"));
         assert_eq!(store.setting("accent").unwrap().as_deref(), Some("1"));
