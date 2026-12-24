@@ -9,7 +9,7 @@ use std::collections::{HashSet, VecDeque};
 use std::io::Write;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,18 +23,18 @@ use windows::Win32::System::Com::{
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
-use windows_sys::Win32::Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute};
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, FrameRect,
     GetDC, GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W, IntersectClipRect,
     InvalidateRect, MonitorFromPoint, MonitorFromWindow, Polygon, Polyline, ReleaseDC, RestoreDC,
     RoundRect, SaveDC, SelectObject, SetBkMode, SetBrushOrgEx, SetMapMode, SetStretchBltMode,
-    SetTextColor, SetViewportExtEx, SetWindowExtEx, StretchBlt, UpdateWindow, ANTIALIASED_QUALITY,
-    DEFAULT_CHARSET, DT_BOTTOM, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, HALFTONE, HDC, HFONT,
-    HGDIOBJ, MM_ANISOTROPIC, MM_TEXT, MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_BRUSH, NULL_PEN,
-    PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    SetTextColor, SetViewportExtEx, SetViewportOrgEx, SetWindowExtEx, StretchBlt,
+    ANTIALIASED_QUALITY, DEFAULT_CHARSET, DT_BOTTOM, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
+    DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE,
+    HALFTONE, HDC, HFONT, HGDIOBJ, MM_ANISOTROPIC, MM_TEXT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    NULL_BRUSH, NULL_PEN, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::Media::Multimedia::mciSendStringW;
 use windows_sys::Win32::Networking::WinHttp::{
@@ -221,15 +221,17 @@ const TIMER_ANSWER: usize = 5;
 const TIMER_SPEAK_PRESS: usize = 7;
 const TIMER_HOVER_EDGE: usize = 8;
 const SPEAK_PRESS_MS: i64 = 140;
-const EXPAND_MS: usize = 360;
+/// 展开/收起弹簧：临界阻尼（ζ=1.0，窗口高度不越过目标），固有频率 ω=16 rad/s。
+const SPRING_OMEGA: f32 = 16.0;
+const SPRING_ZETA: f32 = 1.0;
 const ANSWER_MS: usize = 160;
 const HOVER_EDGE_MS: usize = 180;
 static MSG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SPEAKING: AtomicBool = AtomicBool::new(false);
 static EXPAND_ANIM: AtomicIsize = AtomicIsize::new(0);
-static ANIM_FROM: AtomicIsize = AtomicIsize::new(0);
-static ANIM_TO: AtomicIsize = AtomicIsize::new(0);
-static ANIM_START: AtomicUsize = AtomicUsize::new(0);
+static ANIM_TARGET: AtomicIsize = AtomicIsize::new(0);
+static ANIM_LAST_MS: AtomicUsize = AtomicUsize::new(0);
+static EXPAND_VELOCITY_BITS: AtomicU32 = AtomicU32::new(0);
 static ANSWER_OFFSET: AtomicIsize = AtomicIsize::new(0);
 static ANSWER_START: AtomicUsize = AtomicUsize::new(0);
 static ANSWER_FROM_H: AtomicIsize = AtomicIsize::new(0);
@@ -950,6 +952,11 @@ fn fit_footer_into_height(height: i32, footer_y: i32) -> i32 {
     footer_y.min(height - 48 - CARD_TOP_PAD).max(0)
 }
 
+/// 绘制期作答区顶部：平时等于布局的 `footer_y`；展开动画期间贴当前窗口底边并随高度下移（动画复审）。
+fn footer_top_for_window(layout_footer_y: i32, window_logical_h: i32, footer_dy: i32) -> i32 {
+    layout_footer_y.min((window_logical_h - 48 - CARD_TOP_PAD).max(0)) + footer_dy
+}
+
 unsafe fn card_work_area() -> RECT {
     let hwnd = CARD_HWND.load(Ordering::SeqCst);
     if hwnd != 0 {
@@ -1316,15 +1323,6 @@ unsafe fn move_dialog(hwnd: HWND, cx: i32, cy: i32, wx: i32, wy: i32) {
     );
 }
 
-fn ease_in_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    if t < 0.5 {
-        4.0 * t * t * t
-    } else {
-        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
-    }
-}
-
 fn ease_out_cubic(t: f32) -> f32 {
     let u = 1.0 - t.clamp(0.0, 1.0);
     1.0 - u * u * u
@@ -1333,6 +1331,83 @@ fn ease_out_cubic(t: f32) -> f32 {
 fn smoothstep(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// 临界阻尼弹簧单步（半隐式欧拉）：不越过目标、可中途改目标并保留当前速度（动画复审）。
+fn spring_step(x: f32, v: f32, target: f32, dt: f32) -> (f32, f32) {
+    let dt = dt.clamp(0.001, 0.05);
+    let a = SPRING_OMEGA * SPRING_OMEGA * (target - x) - 2.0 * SPRING_ZETA * SPRING_OMEGA * v;
+    let mut next_v = v + a * dt;
+    let mut next_x = x + next_v * dt;
+    if (target - x).abs() > 1e-6 && (next_x - target) * (x - target) < 0.0 {
+        next_x = target;
+        next_v = 0.0;
+    }
+    (next_x.clamp(0.0, 1.0), next_v)
+}
+
+/// 分阶段显现进度：`t` 在 `[start, end]` 之间从 0 平滑到 1。
+fn reveal_progress(t: f32, start: f32, end: f32) -> f32 {
+    if end <= start {
+        return if t >= end { 1.0 } else { 0.0 };
+    }
+    smoothstep(((t - start) / (end - start)).clamp(0.0, 1.0))
+}
+
+/// 显现阶段的轻微位移：起始落后 `distance` 逻辑 px，到 `end` 归零。
+fn reveal_offset(t: f32, start: f32, end: f32, distance: i32) -> i32 {
+    ((1.0 - reveal_progress(t, start, end)) * distance as f32).round() as i32
+}
+
+/// 释义行的显现透明度：原收起态行常显；新增行按行错峰渐显；
+/// 极小工作区下展开态行数少于收起态时，多余行随进度渐隐（动画复审）。
+fn translation_row_alpha(
+    t: f32,
+    index: usize,
+    collapsed_visible: usize,
+    expanded_visible: usize,
+) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    match (index < collapsed_visible, index < expanded_visible) {
+        (true, true) => 1.0,
+        (false, true) => {
+            let start = (0.20 + (index - collapsed_visible) as f32 * 0.04).min(0.55);
+            reveal_progress(t, start, start + 0.25)
+        }
+        (true, false) => {
+            let start = 0.30 + (index - expanded_visible) as f32 * 0.03;
+            1.0 - reveal_progress(t, start, start + 0.25)
+        }
+        (false, false) => 0.0,
+    }
+}
+
+/// 展开动画的窗口矩形（物理像素）。
+///
+/// 视觉锚点规则（统一上下展开）：词头跟随**卡片顶边**，其相对顶边的偏移只由进度 `t` 决定
+/// （36 → 84 逻辑 px），不随展开方向变化；窗口矩形按 `expand_down` 固定顶边（向下生长）
+/// 或固定底边（向上生长）。向上展开时词头随顶边上移是卡片整体位移，而非额外的内部跳变。
+fn expand_frame_geometry(
+    base: RECT,
+    width: i32,
+    collapsed_h: i32,
+    expanded_h: i32,
+    t: f32,
+    expand_down: bool,
+) -> RECT {
+    let t = t.clamp(0.0, 1.0);
+    let height = collapsed_h + ((expanded_h - collapsed_h) as f32 * t).round() as i32;
+    let top = if expand_down {
+        base.top
+    } else {
+        base.bottom - height
+    };
+    RECT {
+        left: base.left,
+        top,
+        right: base.left + width,
+        bottom: top + height,
+    }
 }
 
 unsafe fn start_hover_edge(hwnd: HWND, target: isize) {
@@ -1360,6 +1435,14 @@ unsafe fn tick_hover_edge(hwnd: HWND) {
 
 fn anim_expanded() -> f32 {
     EXPAND_ANIM.load(Ordering::SeqCst) as f32 / 1000.0
+}
+
+fn expand_velocity() -> f32 {
+    f32::from_bits(EXPAND_VELOCITY_BITS.load(Ordering::SeqCst))
+}
+
+fn set_expand_velocity(value: f32) {
+    EXPAND_VELOCITY_BITS.store(value.to_bits(), Ordering::SeqCst);
 }
 
 unsafe fn window_work_area(hwnd: HWND) -> RECT {
@@ -1397,7 +1480,11 @@ unsafe fn set_expanded(hwnd: HWND, expanded: bool) {
         EXPAND_DOWN.store(should_expand_down(hwnd), Ordering::SeqCst);
     }
     if !animations_enabled() {
+        KillTimer(hwnd, TIMER_ANIM);
         EXPAND_ANIM.store(target, Ordering::SeqCst);
+        ANIM_TARGET.store(target, Ordering::SeqCst);
+        set_expand_velocity(0.0);
+        ANIM_LAST_MS.store(now_ms() as usize, Ordering::SeqCst);
         let height = if expanded {
             spx(expanded_target())
         } else {
@@ -1429,13 +1516,13 @@ unsafe fn set_expanded(hwnd: HWND, expanded: bool) {
         InvalidateRect(hwnd, null(), 1);
         return;
     }
-    let from = EXPAND_ANIM.load(Ordering::SeqCst);
-    if from == target {
+    // 弹簧模型：中途反向只改目标，保留当前进度与速度，避免“先停顿再反向”（动画复审）。
+    let current_target = ANIM_TARGET.load(Ordering::SeqCst) as f32 / 1000.0;
+    if (current_target - (target as f32 / 1000.0)).abs() < 0.0005 {
         return;
     }
-    ANIM_FROM.store(from, Ordering::SeqCst);
-    ANIM_TO.store(target, Ordering::SeqCst);
-    ANIM_START.store(now_ms() as usize, Ordering::SeqCst);
+    ANIM_TARGET.store(target, Ordering::SeqCst);
+    ANIM_LAST_MS.store(now_ms() as usize, Ordering::SeqCst);
     SetTimer(hwnd, TIMER_ANIM, 16, None);
 }
 
@@ -1550,33 +1637,43 @@ unsafe fn sync_expanded_height(hwnd: HWND) {
 }
 
 unsafe fn tick_expand(hwnd: HWND) {
-    let start = ANIM_START.load(Ordering::SeqCst) as i64;
-    let elapsed = (now_ms() - start).max(0) as f32;
-    let t = (elapsed / EXPAND_MS as f32).clamp(0.0, 1.0);
-    let eased = ease_in_out_cubic(t);
-    let from = ANIM_FROM.load(Ordering::SeqCst) as f32;
-    let to = ANIM_TO.load(Ordering::SeqCst) as f32;
-    let value = (from + (to - from) * eased).round() as isize;
-    EXPAND_ANIM.store(value, Ordering::SeqCst);
+    let now = now_ms();
+    let last = ANIM_LAST_MS.swap(now as usize, Ordering::SeqCst) as i64;
+    let dt = ((now - last).clamp(1, 50)) as f32 / 1000.0;
+    let target = ANIM_TARGET.load(Ordering::SeqCst) as f32 / 1000.0;
+    let (mut next_x, mut next_v) = spring_step(anim_expanded(), expand_velocity(), target, dt);
+    let done = (next_x - target).abs() < 0.001 && next_v.abs() < 0.02;
+    if done {
+        next_x = target;
+        next_v = 0.0;
+    }
+    set_expand_velocity(next_v);
+    EXPAND_ANIM.store((next_x * 1000.0).round() as isize, Ordering::SeqCst);
 
     let collapsed = spx(collapsed_target());
     let expanded = spx(expanded_target());
-    let height = collapsed + ((expanded - collapsed) as f32 * value as f32 / 1000.0).round() as i32;
-    let mut rect: RECT = zeroed();
-    if GetWindowRect(hwnd, &mut rect) != 0 {
-        let current = rect.bottom - rect.top;
-        if current != height {
-            let work = window_work_area(hwnd);
-            let width = spx(card_width());
-            let desired_top = if EXPAND_DOWN.load(Ordering::SeqCst) {
-                rect.top
-            } else {
-                rect.bottom - height
-            };
-            let max_top = (work.bottom - height).max(work.top);
-            let top = desired_top.clamp(work.top, max_top);
-            let max_left = (work.right - width).max(work.left);
-            let left = rect.left.clamp(work.left, max_left);
+    let mut base: RECT = zeroed();
+    if GetWindowRect(hwnd, &mut base) != 0 {
+        let width = spx(card_width());
+        let frame = expand_frame_geometry(
+            base,
+            width,
+            collapsed,
+            expanded,
+            next_x,
+            EXPAND_DOWN.load(Ordering::SeqCst),
+        );
+        let height = frame.bottom - frame.top;
+        let work = window_work_area(hwnd);
+        let max_top = (work.bottom - height).max(work.top);
+        let top = frame.top.clamp(work.top, max_top);
+        let max_left = (work.right - width).max(work.left);
+        let left = frame.left.clamp(work.left, max_left);
+        if base.left != left
+            || base.top != top
+            || base.right != left + width
+            || base.bottom != top + height
+        {
             SetWindowPos(
                 hwnd,
                 null_mut(),
@@ -1588,10 +1685,9 @@ unsafe fn tick_expand(hwnd: HWND) {
             );
         }
     }
+    // 只标记重绘，由消息循环自然合并 WM_PAINT；不再逐帧 UpdateWindow / DwmFlush（动画复审）。
     InvalidateRect(hwnd, null(), 1);
-    UpdateWindow(hwnd);
-    let _ = DwmFlush();
-    if t >= 1.0 {
+    if done {
         KillTimer(hwnd, TIMER_ANIM);
     }
 }
@@ -2448,7 +2544,12 @@ unsafe fn paint(hwnd: HWND) {
     let pad = CARD_PAD;
     let content_right = w - pad;
     let answer_fade = 1.0 - (ANSWER_OFFSET.load(Ordering::SeqCst) as f32 / 80.0) * 0.55;
-    let sect = smoothstep((t - 0.05) / 0.90) * answer_fade;
+    // 分层显现：顶栏较早 → 详情/词根稍后（轻微上移 8px）→ 作答按钮最后（上移 6px）（动画复审）。
+    let top_p = reveal_progress(t, 0.0, 0.45) * answer_fade;
+    let detail_p = reveal_progress(t, 0.25, 0.72) * answer_fade;
+    let footer_p = reveal_progress(t, 0.55, 0.95) * answer_fade;
+    let detail_dy = reveal_offset(t, 0.25, 0.72, 8);
+    let footer_dy = reveal_offset(t, 0.55, 0.95, 6);
     let press_start = SPEAK_PRESS_START.load(Ordering::SeqCst) as i64;
     let press = if press_start > 0 {
         (1.0 - (now_ms() - press_start) as f32 / SPEAK_PRESS_MS as f32).clamp(0.0, 1.0)
@@ -2466,6 +2567,8 @@ unsafe fn paint(hwnd: HWND) {
             ui.streak,
         )
     };
+    // 作答区贴当前窗口底边并随展开高度下移，避免动画早期按钮落到窗口外再突然出现。
+    let footer_top = footer_top_for_window(layout.footer_y, rc.bottom, footer_dy);
 
     let phon = cached_font(&FONT_CARD_PHON, -22, 500, "Segoe UI");
     let small = cached_font(&FONT_CARD_SMALL, -15, 500, "Microsoft YaHei UI");
@@ -2485,8 +2588,8 @@ unsafe fn paint(hwnd: HWND) {
     let phon_y = word_y + 84;
     let trans_y = word_y + 132;
 
-    if sect > 0.02 {
-        let top_color = blend(C_BG, C_MUTED, sect);
+    if top_p > 0.02 {
+        let top_color = blend(C_BG, C_MUTED, top_p);
         draw_text(
             hdc,
             small,
@@ -2509,7 +2612,7 @@ unsafe fn paint(hwnd: HWND) {
                     right: pad + 124,
                     bottom: 48,
                 },
-                blend(C_BG, C_COPPER, sect),
+                blend(C_BG, C_COPPER, top_p),
             );
             draw_text(
                 hdc,
@@ -2526,7 +2629,7 @@ unsafe fn paint(hwnd: HWND) {
             );
         }
         let [stats_rect, settings_rect] = topbar_icon_rects(content_right, 26);
-        let icon_color = blend(C_BG, C_MUTED, sect);
+        let icon_color = blend(C_BG, C_MUTED, top_p);
         draw_topbar_icon(hdc, stats_rect, TopIcon::Stats, icon_color, C_BG);
         draw_topbar_icon(hdc, settings_rect, TopIcon::Settings, icon_color, C_BG);
     }
@@ -2590,21 +2693,22 @@ unsafe fn paint(hwnd: HWND) {
     draw_speaker_in(hdc, button, icon, bg);
 
     let lines = parse_translation_lines(&translation);
-    // 收起态最多 5 行且不提示展开；展开态按实际行数完全显示（受屏幕高度约束时补省略号）
-    let expanded = t > 0.5;
-    let max_lines = if expanded {
-        layout.expanded_visible
-    } else {
-        layout.collapsed_visible
-    };
-    for (index, (pos, gloss)) in lines.iter().take(max_lines).enumerate() {
+    // 收起态最多 5 行且不提示展开；展开态按实际行数完全显示（受屏幕高度约束时补省略号）。
+    // 行数变化不做 50% 阈值硬切：原行常显，新增行按行错峰渐显，展开态更少时多余行渐隐（动画复审）。
+    let row_count = layout.collapsed_visible.max(layout.expanded_visible);
+    for (index, (pos, gloss)) in lines.iter().take(row_count).enumerate() {
+        let alpha =
+            translation_row_alpha(t, index, layout.collapsed_visible, layout.expanded_visible);
+        if alpha <= 0.02 {
+            continue;
+        }
         let y = trans_y + index as i32 * CARD_ROW_H;
         let domain_gloss = pos.is_empty() && gloss.trim_start().starts_with('[');
         if !pos.is_empty() {
             draw_text(
                 hdc,
                 pos_font,
-                C_POS,
+                blend(C_BG, C_POS, alpha),
                 pos,
                 RECT {
                     left: pad,
@@ -2616,14 +2720,18 @@ unsafe fn paint(hwnd: HWND) {
             );
         }
         let mut shown = gloss.clone();
-        if expanded && index + 1 == max_lines && lines.len() > max_lines {
+        let ellipsis = t > 0.5
+            && index + 1 == layout.expanded_visible
+            && lines.len() > layout.expanded_visible;
+        if ellipsis {
             shown.push('…');
         }
         // 领域释义（[计]/[医]/[法]）降级为弱化色与较小字号，避免与核心释义同权
+        let base_color = if domain_gloss { C_LABEL } else { C_PAPER };
         draw_text_clipped(
             hdc,
             if domain_gloss { zh } else { trans },
-            if domain_gloss { C_LABEL } else { C_PAPER },
+            blend(C_BG, base_color, alpha),
             &shown,
             RECT {
                 left: pad + 48,
@@ -2635,20 +2743,18 @@ unsafe fn paint(hwnd: HWND) {
         );
     }
 
-    if sect > 0.02 {
+    if detail_p > 0.02 {
         // 窗口高度受工作区限制时，内容区裁剪到作答区上方，避免正文与按钮重叠（DW-010 复审）。
         let saved_dc = SaveDC(hdc);
-        IntersectClipRect(
-            hdc,
-            0,
-            0,
-            rc.right,
-            layout.footer_y.saturating_sub(4).max(0),
-        );
-        let line = blend(C_BG, edge_line, sect);
-        let paper = blend(C_BG, C_PAPER, sect);
-        let muted = blend(C_BG, C_MUTED, sect);
-        let label_color = blend(C_BG, C_LABEL, sect);
+        IntersectClipRect(hdc, 0, 0, rc.right, footer_top.saturating_sub(4).max(0));
+        if detail_dy > 0 {
+            // 详情整体从下方 8px 内滑入；RestoreDC 会一并恢复视口原点。
+            SetViewportOrgEx(hdc, 0, spx(detail_dy), null_mut());
+        }
+        let line = blend(C_BG, edge_line, detail_p);
+        let paper = blend(C_BG, C_PAPER, detail_p);
+        let muted = blend(C_BG, C_MUTED, detail_p);
+        let label_color = blend(C_BG, C_LABEL, detail_p);
 
         draw_rule(hdc, pad, content_right, layout.rule1, line);
         draw_text(
@@ -2672,7 +2778,7 @@ unsafe fn paint(hwnd: HWND) {
             definition
         };
         let def_font = if empty_definition { zh } else { serif };
-        let pos_color = blend(C_BG, C_POS, sect);
+        let pos_color = blend(C_BG, C_POS, detail_p);
         let mut def_y = layout.def_y;
         for (pos, gloss) in parse_translation_lines(&definition).iter().take(5) {
             let line_h = definition_line_height(hdc, def_font, pos, gloss, content_right - pad);
@@ -2814,23 +2920,25 @@ unsafe fn paint(hwnd: HWND) {
         draw_rule(hdc, pad, content_right, layout.rule4, line);
         if saved_dc != 0 {
             RestoreDC(hdc, saved_dc);
+        } else {
+            SetViewportOrgEx(hdc, 0, 0, null_mut());
         }
     }
 
-    if sect > 0.02 {
-        // v3 纯作答三态：不认识 / 模糊 / 认识，左→右掌握度递增
-        let [b1, b2, b3] = footer_button_rects(pad, content_right, layout.footer_y);
+    if footer_p > 0.02 {
+        // v3 纯作答三态：不认识 / 模糊 / 认识，左→右掌握度递增；最后出现并上移 6px 收敛。
+        let [b1, b2, b3] = footer_button_rects(pad, content_right, footer_top);
         draw_card_button(
             hdc,
             b1,
             "不认识",
             None,
             blend(C_PAPER, C_RED, 0.15),
-            sect,
+            footer_p,
             Some(blend(edge_border, C_RED, 0.18)),
         );
-        draw_card_button(hdc, b2, "模糊", None, C_PAPER, sect, None);
-        draw_card_button(hdc, b3, "认识", Some(C_COPPER), C_BTN_INK, sect, None);
+        draw_card_button(hdc, b2, "模糊", None, C_PAPER, footer_p, None);
+        draw_card_button(hdc, b3, "认识", Some(C_COPPER), C_BTN_INK, footer_p, None);
     }
 
     SetMapMode(mem_dc, MM_TEXT);
@@ -5659,12 +5767,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        clipboard_text_from_units, expanded_height_limit, filter_concise_lines,
-        fit_footer_into_height, footer_button_rects, inline_speaker_rect, invalidate_session_queue,
-        now_secs, parse_translation_lines, reconcile_session_queue, replace_database_from,
-        shown_phonetic_text, today_days, topbar_icon_rects, valid_audio, word_tier, Ui,
-        CARD_COLLAPSED_BASE_H, CARD_COLLAPSED_LINES_MAX, CARD_ROW_H, CARD_TOP_PAD, CARD_WIDTH,
-        CLIPBOARD_MAX_UNITS,
+        clipboard_text_from_units, expand_frame_geometry, expanded_height_limit,
+        filter_concise_lines, fit_footer_into_height, footer_button_rects, footer_top_for_window,
+        inline_speaker_rect, invalidate_session_queue, now_secs, parse_translation_lines,
+        reconcile_session_queue, replace_database_from, reveal_offset, reveal_progress,
+        shown_phonetic_text, spring_step, today_days, topbar_icon_rects, translation_row_alpha,
+        valid_audio, word_tier, Ui, CARD_COLLAPSED_BASE_H, CARD_COLLAPSED_LINES_MAX, CARD_ROW_H,
+        CARD_TOP_PAD, CARD_WIDTH, CLIPBOARD_MAX_UNITS, RECT,
     };
     use std::collections::VecDeque;
 
@@ -5848,6 +5957,16 @@ mod tests {
     }
 
     #[test]
+    fn footer_tracks_window_bottom_during_expand() {
+        // 动画复审：展开途中作答区贴当前窗口底边，不落到窗口外；定格后回到布局位置
+        assert_eq!(footer_top_for_window(620, 704, 0), 620);
+        let mid = footer_top_for_window(620, 500, 4);
+        assert_eq!(mid, 420);
+        assert!(mid + 48 <= 500, "footer stays inside the animating window");
+        assert_eq!(footer_top_for_window(620, 704, 0) + 48 + CARD_TOP_PAD, 704);
+    }
+
+    #[test]
     fn reconcile_keeps_fuzzy_repeat_position_and_reinforcement() {
         // DW-004 复审：设置变更不得让当日回炉卡提前，也不得重置单日巩固次数
         use deskwords_core::Grade;
@@ -5970,5 +6089,112 @@ mod tests {
         for path in [&target, &good, &corrupt, &staging] {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn spring_step_is_critically_damped_without_overshoot() {
+        // P1：临界阻尼弹簧从 0→1 单调收敛、不越过目标；收起同理
+        let mut x = 0.0f32;
+        let mut v = 0.0f32;
+        for _ in 0..200 {
+            let (next_x, next_v) = spring_step(x, v, 1.0, 0.016);
+            assert!(next_x >= x, "expand must be monotonic");
+            assert!(next_x <= 1.0, "must not overshoot target: {next_x}");
+            x = next_x;
+            v = next_v;
+        }
+        assert!((x - 1.0).abs() < 0.01, "settles near target: {x}");
+
+        let mut x = 1.0f32;
+        let mut v = 0.0f32;
+        for _ in 0..200 {
+            let (next_x, next_v) = spring_step(x, v, 0.0, 0.016);
+            assert!(next_x <= x, "collapse must be monotonic");
+            assert!(next_x >= 0.0, "must not undershoot target: {next_x}");
+            x = next_x;
+            v = next_v;
+        }
+        assert!(x < 0.01, "settles near collapsed: {x}");
+    }
+
+    #[test]
+    fn spring_reversal_keeps_momentum_and_retargets() {
+        // P1：中途反向只改目标，速度不被清零 → 惯性延续片刻后自然反向
+        let (x_next, v_next) = spring_step(0.6, 3.0, 0.0, 0.001);
+        assert!(x_next > 0.6, "momentum carries briefly at reversal");
+        assert!(v_next > 0.0, "velocity must not be zeroed abruptly");
+
+        let mut x = 0.5f32;
+        let mut v = 4.0f32;
+        let mut reversed = false;
+        for _ in 0..60 {
+            let (next_x, next_v) = spring_step(x, v, 0.0, 0.016);
+            if next_x < 0.5 {
+                reversed = true;
+            }
+            x = next_x;
+            v = next_v;
+        }
+        assert!(reversed, "eventually moves toward the new target");
+        assert!(x < 0.1, "reaches collapsed state: {x}");
+    }
+
+    #[test]
+    fn translation_rows_fade_in_without_midpoint_jump() {
+        // P0：不再在 t=0.5 处整块切换释义行数
+        for index in 0..8 {
+            let before = translation_row_alpha(0.499, index, 5, 8);
+            let after = translation_row_alpha(0.501, index, 5, 8);
+            assert!(
+                (after - before).abs() < 0.05,
+                "row {index} jumps at midpoint: {before} -> {after}"
+            );
+        }
+        assert!((0..5).all(|i| translation_row_alpha(0.0, i, 5, 8) == 1.0));
+        assert!((5..8).all(|i| translation_row_alpha(0.0, i, 5, 8) == 0.0));
+        assert!((0..8).all(|i| (translation_row_alpha(1.0, i, 5, 8) - 1.0).abs() < 1e-6));
+
+        // 极小工作区：展开态显示行数少于收起态时，多余行渐隐而不是硬切
+        assert_eq!(translation_row_alpha(0.0, 3, 5, 2), 1.0);
+        assert_eq!(translation_row_alpha(1.0, 3, 5, 2), 0.0);
+        assert_eq!(translation_row_alpha(1.0, 1, 5, 2), 1.0);
+    }
+
+    #[test]
+    fn staged_reveal_orders_top_details_footer() {
+        // P1：顶栏 → 详情 → 作答按钮依次显现，位移最终收敛为 0
+        assert!(reveal_progress(0.2, 0.0, 0.45) > reveal_progress(0.2, 0.25, 0.72));
+        assert_eq!(reveal_progress(0.2, 0.25, 0.72), 0.0);
+        assert!(reveal_progress(0.5, 0.25, 0.72) > reveal_progress(0.5, 0.55, 0.95));
+        assert_eq!(reveal_progress(1.0, 0.55, 0.95), 1.0);
+        assert_eq!(reveal_offset(1.0, 0.25, 0.72, 8), 0);
+        assert_eq!(reveal_offset(0.0, 0.25, 0.72, 8), 8);
+        assert_eq!(reveal_offset(0.0, 0.55, 0.95, 6), 6);
+    }
+
+    #[test]
+    fn expand_frame_geometry_anchors_top_or_bottom_consistently() {
+        // P1：向下展开固定顶边、向上展开固定底边；高度按进度连续且端点与静态布局一致
+        let base = RECT {
+            left: 100,
+            top: 400,
+            right: 700,
+            bottom: 700,
+        };
+        let down = expand_frame_geometry(base, 600, 300, 700, 0.5, true);
+        assert_eq!(down.top, base.top);
+        assert_eq!(down.bottom - down.top, 500);
+        assert_eq!(down.left, 100);
+        let up = expand_frame_geometry(base, 600, 300, 700, 0.5, false);
+        assert_eq!(up.bottom, base.bottom);
+        assert_eq!(up.bottom - up.top, 500);
+        assert_eq!(
+            expand_frame_geometry(base, 600, 300, 700, 0.0, true).bottom - base.top,
+            300
+        );
+        assert_eq!(
+            expand_frame_geometry(base, 600, 300, 700, 1.0, false).top,
+            0
+        );
     }
 }
