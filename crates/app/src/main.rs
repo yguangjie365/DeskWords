@@ -357,29 +357,46 @@ fn normalized_word(word: &str) -> String {
         .collect()
 }
 
-/// `data/audio/{us|uk}/{normalized_word}.{mp3|wav}`：美音 MP3（type=2），英音 WAV（type=1）。
-fn audio_cache_path(word: &str, accent: i64) -> Option<std::path::PathBuf> {
+/// 口音缓存基名：`data/audio/{us|uk}/{normalized_word}`，扩展名由实际音频格式决定。
+fn audio_cache_base(word: &str, accent: i64) -> Option<std::path::PathBuf> {
     let name = normalized_word(word);
     if name.is_empty() {
         return None;
     }
-    let dir = data_dir()?
-        .join("audio")
-        .join(if accent == 1 { "uk" } else { "us" });
-    let ext = if accent == 1 { "wav" } else { "mp3" };
-    Some(dir.join(format!("{name}.{ext}")))
+    Some(
+        data_dir()?
+            .join("audio")
+            .join(if accent == 1 { "uk" } else { "us" })
+            .join(name),
+    )
 }
 
-/// 校验真实音频魔数与最小体积，防止 404 HTML 落盘。
-fn valid_audio(data: &[u8], accent: i64) -> bool {
-    if data.len() <= 1024 || data.len() > 2 * 1024 * 1024 {
-        return false;
+/// 查找已存在的缓存文件（`.mp3` / `.wav` 都算命中），避免因格式变化重复下载。
+fn existing_audio_cache(word: &str, accent: i64) -> Option<std::path::PathBuf> {
+    let base = audio_cache_base(word, accent)?;
+    ["mp3", "wav"]
+        .into_iter()
+        .map(|ext| base.with_extension(ext))
+        .find(|path| path.is_file())
+}
+
+/// 按真实字节判定音频格式与扩展名。
+///
+/// 有道 `dictvoice` 的 `type=1`（英音）与 `type=2`（美音）都会返回 `audio/mpeg`，
+/// 个别词条的 `type=1` 仍返回 WAV；不能按口音假设格式（2026-12-25 实测修正）。
+fn audio_extension(data: &[u8]) -> Option<&'static str> {
+    if data.len() <= 1024 || data.len() > AUDIO_MAX_BYTES {
+        return None;
     }
-    if accent == 1 {
-        data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WAVE"
-    } else {
-        &data[..3] == b"ID3" || (data[0] == 0xFF && (data[1] == 0xFB || data[1] == 0xF3))
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WAVE" {
+        return Some("wav");
     }
+    if data.starts_with(b"ID3")
+        || (data.len() >= 2 && data[0] == 0xFF && matches!(data[1], 0xFB | 0xF3 | 0xF2 | 0xFA))
+    {
+        return Some("mp3");
+    }
+    None
 }
 
 /// 读取 HTTP 数值型响应头（状态码、Content-Length 等）。
@@ -491,7 +508,7 @@ unsafe fn https_get(host: &str, object: &str) -> Option<Vec<u8>> {
 
 const AUDIO_MAX_BYTES: usize = 2 * 1024 * 1024;
 
-fn download_audio(word: &str, accent: i64) -> Option<Vec<u8>> {
+fn download_audio(word: &str, accent: i64) -> Option<(Vec<u8>, &'static str)> {
     let name = normalized_word(word);
     if name.is_empty() {
         return None;
@@ -499,11 +516,8 @@ fn download_audio(word: &str, accent: i64) -> Option<Vec<u8>> {
     let kind = if accent == 1 { 1 } else { 2 };
     let object = format!("/dictvoice?audio={name}&type={kind}");
     let data = unsafe { https_get("dict.youdao.com", &object) }?;
-    if valid_audio(&data, accent) {
-        Some(data)
-    } else {
-        None
-    }
+    let extension = audio_extension(&data)?;
+    Some((data, extension))
 }
 
 static AUDIO_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -539,11 +553,18 @@ fn store_audio_cache(path: &std::path::Path, data: &[u8]) -> bool {
     true
 }
 
-/// 缓存文件本身是否仍像一份合法音频（用于区分“文件损坏”与“一时播放失败”）。
-fn cache_file_valid(path: &std::path::Path, accent: i64) -> bool {
-    std::fs::read(path)
-        .map(|bytes| valid_audio(&bytes, accent))
-        .unwrap_or(false)
+/// 缓存文件是否仍像合法音频，且扩展名与实际格式一致
+/// （用于区分“文件损坏/格式错配”与“一时播放失败”）。
+fn cache_file_valid(path: &std::path::Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Some(extension) = audio_extension(&bytes) else {
+        return false;
+    };
+    path.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(extension))
 }
 
 /// 用 Win32 MCI 播放缓存音频，零外部解码库。
@@ -563,13 +584,13 @@ fn prefetch_audio(word: &str, accent: i64) {
     if unsafe { is_fullscreen_busy() } {
         return;
     }
-    let Some(path) = audio_cache_path(word, accent) else {
+    let Some(base) = audio_cache_base(word, accent) else {
         return;
     };
-    if path.exists() {
+    if existing_audio_cache(word, accent).is_some() {
         return;
     }
-    let key = path.to_string_lossy().to_string();
+    let key = base.to_string_lossy().to_string();
     {
         let mut set = AUDIO_PREFETCHING.lock().unwrap();
         if set.contains(&key) {
@@ -579,7 +600,8 @@ fn prefetch_audio(word: &str, accent: i64) {
     }
     let word = word.to_string();
     std::thread::spawn(move || {
-        if let Some(data) = download_audio(&word, accent) {
+        if let Some((data, extension)) = download_audio(&word, accent) {
+            let path = base.with_extension(extension);
             let _ = store_audio_cache(&path, &data);
         }
         let mut set = AUDIO_PREFETCHING.lock().unwrap();
@@ -630,16 +652,19 @@ fn speak(word: &str) {
     std::thread::spawn(move || {
         let accent = accent_setting();
         let mut played = false;
-        if let Some(path) = audio_cache_path(&word, accent) {
-            if !path.exists() {
-                if let Some(data) = download_audio(&word, accent) {
+        if let Some(base) = audio_cache_base(&word, accent) {
+            let mut cached = existing_audio_cache(&word, accent);
+            if cached.is_none() {
+                if let Some((data, extension)) = download_audio(&word, accent) {
+                    let path = base.with_extension(extension);
                     let _ = store_audio_cache(&path, &data);
                 }
+                cached = existing_audio_cache(&word, accent);
             }
-            if path.exists() {
+            if let Some(path) = cached {
                 played = unsafe { play_mci(&path) };
-                if !played && !cache_file_valid(&path, accent) {
-                    // 确认缓存损坏才删除，下次播放会重新下载；缓存空间本身不设上限（决策 4）。
+                if !played && !cache_file_valid(&path) {
+                    // 确认缓存损坏或格式错配才删除，下次播放会重新下载（决策 4：不设容量上限）。
                     let _ = std::fs::remove_file(&path);
                 }
             }
@@ -5904,14 +5929,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        anim_now_ms, clipboard_text_from_units, ellipsis_alpha, expand_frame_geometry,
-        expanded_height_limit, filter_concise_lines, fit_footer_into_height, footer_button_rects,
-        footer_top_for_window, inline_speaker_rect, invalidate_session_queue, now_secs,
-        opacity_from_setting, parse_translation_lines, reconcile_session_queue,
+        anim_now_ms, audio_extension, clipboard_text_from_units, ellipsis_alpha,
+        expand_frame_geometry, expanded_height_limit, filter_concise_lines, fit_footer_into_height,
+        footer_button_rects, footer_top_for_window, inline_speaker_rect, invalidate_session_queue,
+        now_secs, opacity_from_setting, parse_translation_lines, reconcile_session_queue,
         replace_database_from, reveal_offset, reveal_progress, should_reselect_anchor,
         shown_phonetic_text, spring_step, today_days, topbar_icon_rects, translation_row_alpha,
-        valid_audio, word_tier, Ui, CARD_COLLAPSED_BASE_H, CARD_COLLAPSED_LINES_MAX, CARD_ROW_H,
-        CARD_TOP_PAD, CARD_WIDTH, CLIPBOARD_MAX_UNITS, RECT,
+        word_tier, Ui, CARD_COLLAPSED_BASE_H, CARD_COLLAPSED_LINES_MAX, CARD_ROW_H, CARD_TOP_PAD,
+        CARD_WIDTH, CLIPBOARD_MAX_UNITS, RECT,
     };
     use std::collections::VecDeque;
 
@@ -6002,19 +6027,25 @@ mod tests {
     }
 
     #[test]
-    fn phonetic_wrapping_and_audio_magic_validation() {
+    fn phonetic_wrapping_and_audio_format_detection() {
         assert_eq!(shown_phonetic_text("'æsid"), "/'æsid/");
         assert_eq!(shown_phonetic_text("/'æsid/"), "/'æsid/");
         assert_eq!(shown_phonetic_text("  "), "");
+
+        // 格式按真实字节识别，与口音无关：type=1 英音也可能返回 MP3（2026-12-25 实测）。
         let mut mp3 = vec![0u8; 2048];
         mp3[..3].copy_from_slice(b"ID3");
-        assert!(valid_audio(&mp3, 0));
-        assert!(!valid_audio(&mp3, 1));
+        assert_eq!(audio_extension(&mp3), Some("mp3"));
+        let mut mp3_frame = vec![0u8; 2048];
+        mp3_frame[0] = 0xFF;
+        mp3_frame[1] = 0xFB;
+        assert_eq!(audio_extension(&mp3_frame), Some("mp3"));
         let mut wav = vec![0u8; 2048];
         wav[..4].copy_from_slice(b"RIFF");
         wav[8..12].copy_from_slice(b"WAVE");
-        assert!(valid_audio(&wav, 1));
-        assert!(!valid_audio(b"<html>404</html>", 0));
+        assert_eq!(audio_extension(&wav), Some("wav"));
+        assert_eq!(audio_extension(b"<html>404</html>"), None);
+        assert_eq!(audio_extension(&vec![0xFFu8; 512]), None);
     }
 
     #[test]
