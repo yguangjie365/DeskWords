@@ -760,7 +760,14 @@ fn open_store() -> Option<Store> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?.join("data");
     std::fs::create_dir_all(&dir).ok()?;
-    let mut store = Store::open(&dir.join("deskwords.db")).ok()?;
+    let mut store = match Store::open(&dir.join("deskwords.db")) {
+        Ok(store) => store,
+        Err(err) => {
+            // 包括来自更新版本的数据库被拒绝打开（DW-020），保留日志便于定位。
+            log(&format!("[db] open failed: {err}"));
+            return None;
+        }
+    };
     if store.word_count().unwrap_or(0) == 0 {
         if let Err(err) = store.seed(SAMPLE_WORDS) {
             log(&format!("[db] seed failed: {err}"));

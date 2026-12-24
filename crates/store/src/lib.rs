@@ -145,10 +145,20 @@ fn integrity_ok(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(violations.next()?.is_none())
 }
 
-/// 只接受不高于当前 schema 版本的数据库；高于当前版本说明来自更新版本，拒绝恢复。
+/// 只接受 `[0, SCHEMA_VERSION]` 内的数据库版本：高于当前版本说明来自更新版本，拒绝打开；
+/// 负值属于非法状态，同样拒绝。
 fn version_supported(conn: &Connection) -> rusqlite::Result<bool> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    Ok(version <= SCHEMA_VERSION)
+    Ok((0..=SCHEMA_VERSION).contains(&version))
+}
+
+fn unsupported_version(version: i64, supported: i64) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+        Some(format!(
+            "unsupported database schema version {version} (this build supports 0..={supported})"
+        )),
+    )
 }
 
 fn schema_complete(conn: &Connection) -> rusqlite::Result<bool> {
@@ -287,7 +297,16 @@ impl Store {
 
     /// 迁移只做“缺列补齐”，列是否存在由 `PRAGMA table_info` 判定，
     /// 不再用忽略 `ALTER TABLE` 错误的方式猜测（DW-013）。
+    ///
+    /// 任何写操作之前先读 `user_version`：来自更新版本的库（版本高于当前支持范围）
+    /// 必须拒绝打开，且不得执行任何 `CREATE`/`ALTER`（DW-020）。
     fn migrate(&self) -> rusqlite::Result<()> {
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if !(0..=SCHEMA_VERSION).contains(&version) {
+            return Err(unsupported_version(version, SCHEMA_VERSION));
+        }
         self.conn.execute_batch(SCHEMA)?;
         self.ensure_column("word", "definition", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column(
@@ -300,9 +319,6 @@ impl Store {
             "interval_days",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
-        let version: i64 = self
-            .conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version < SCHEMA_VERSION {
             self.conn
                 .pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -1431,6 +1447,83 @@ mod tests {
                 .unwrap();
         }
         assert!(!verify_database_file(&path).unwrap());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn open_rejects_future_schema_version_without_modifying_database() {
+        // DW-020：普通启动路径也必须拒绝未来版本库，且不得执行任何迁移写入
+        let path = temp_db_path("future-open");
+        cleanup(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE word (
+                    id INTEGER PRIMARY KEY,
+                    spelling TEXT NOT NULL UNIQUE,
+                    phonetic TEXT NOT NULL DEFAULT '',
+                    translation TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE TABLE future_only (id INTEGER PRIMARY KEY, note TEXT NOT NULL DEFAULT '');
+                 INSERT INTO word(spelling, phonetic, translation) VALUES('alpha', '', '');
+                 INSERT INTO future_only(note) VALUES('keep me');
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        let snapshot = |path: &Path| -> (Vec<String>, Vec<String>, i64, String) {
+            let conn = Connection::open(path).unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type IN ('table','index') ORDER BY name",
+                )
+                .unwrap();
+            let objects: Vec<String> = stmt
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect();
+            let mut stmt = conn.prepare("PRAGMA table_info(word)").unwrap();
+            let word_columns: Vec<String> = stmt
+                .query_map([], |row| row.get(1))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            let note: String = conn
+                .query_row("SELECT note FROM future_only", [], |row| row.get(0))
+                .unwrap();
+            (objects, word_columns, version, note)
+        };
+        let before = snapshot(&path);
+
+        // 该库缺 definition 列且缺业务表：旧逻辑若先跑 SCHEMA/ALTER 会立刻改变结构
+        assert!(Store::open(&path).is_err());
+        let after = snapshot(&path);
+        assert_eq!(after, before);
+        assert_eq!(after.2, 3);
+        assert_eq!(after.1, vec!["id", "spelling", "phonetic", "translation"]);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn integrity_check_rejects_negative_schema_version() {
+        // DW-020：负版本号属于非法状态，恢复校验与普通启动都应拒绝
+        let path = temp_db_path("negative-version");
+        cleanup(&path);
+        {
+            let mut store = Store::open(&path).unwrap();
+            store.seed(&[("alpha", "", "")]).unwrap();
+            store
+                .conn
+                .execute_batch("PRAGMA user_version = -1")
+                .unwrap();
+            assert!(!store.integrity_check().unwrap());
+        }
+        assert!(!verify_database_file(&path).unwrap());
+        assert!(Store::open(&path).is_err());
         cleanup(&path);
     }
 
