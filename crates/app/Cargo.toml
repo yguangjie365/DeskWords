@@ -1,0 +1,34 @@
+[package]
+name = "deskwords-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeskWords 的 Windows 桌面外壳"
+
+[dependencies]
+deskwords-core = { path = "../core" }
+deskwords-store = { path = "../store" }
+windows = { version = "=0.58.0", features = [
+    "Win32_Foundation",
+    "Win32_Media_Speech",
+    "Win32_System_Com",
+] }
+windows-sys = { version = "=0.59.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_Media_Multimedia",
+    "Win32_Networking_WinHttp",
+    "Win32_UI_Shell",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

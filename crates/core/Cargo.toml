@@ -1,0 +1,8 @@
+[package]
+name = "deskwords-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeskWords 的纯逻辑层：复习调度与队列生成（无平台依赖）"
+
+[dependencies]

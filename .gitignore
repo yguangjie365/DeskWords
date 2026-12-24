@@ -1,0 +1,15 @@
+/target
+/probe/
+/data-src/
+/dist/
+/data-src/*.csv
+*.log
+.idea/
+.vscode/
+.workbuddy/
+*.miora
+__pycache__/
+*.pyc
+/docs/
+/PROJECT.md
+/AGENTS.md

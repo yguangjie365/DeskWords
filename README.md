@@ -1,0 +1,60 @@
+# DeskWords
+
+Windows 11 桌面常驻背单词卡片。Rust + Win32 GDI 自绘，绿色便携、本地 SQLite 存储，以「环境触发式微学习」为定位：回到桌面时扫一眼卡片，按需单击展开深潜，不打断工作流。
+
+## 核心特性
+
+- **零打扰常驻**：不置顶、可拖动、可调透明度（下限 70）；全屏应用运行时通过 `SHQueryUserNotificationState` 暂停显示与预取，不弹通知、无模态弹窗；单实例运行（`DeskWordsSingleInstance` 互斥锁）。
+- **单击切换两态**：卡片范围内原地单击切换收起 ↔ 展开（`Esc` 收起），位移超过 2 px 走拖拽；禁用文本选中与复制。
+- **固定宽度、动态高度**：主卡片固定 600 逻辑 px，适配 150% DPI（Per-Monitor DPI Awareness V2）；词条字号按实测词长在 70→46 间降级以单行容纳长词；收起态高度 `204 + 32 × min(释义行数, 5)`，展开态按实际内容顺延并钳制在工作区可用高度内。
+- **三态作答与 SM-2**：`不认识 / 模糊 / 认识` 等宽底栏，驱动间隔重复调度与当日会话队列重排；调度与队列逻辑位于独立的 `deskwords-core` crate，跨平台可测。
+- **发音**：音标旁唯一内联发音按钮（4× 超采样抗锯齿，140 ms 按压反馈）。发音链路为「本地磁盘缓存 → 有道 dictvoice 真人发音（美音/英音可切）→ Windows SAPI 兜底」，全屏或接口不可用时静默降级。
+- **对话框与统计**：顶栏统计/设置图标化（36×36 热区）；设置、统计、取词、从备份恢复四个对话框统一 540 逻辑 px、不透明，锚定主卡片居中并限制在卡片范围内。统计面板含今日完成、待复习量、连续天数、正确率与遗忘曲线。
+
+### 网络边界
+
+唯一外部主机为 `dict.youdao.com`，仅用于按需下载单词发音音频（缓存于 `data/audio/{us|uk}/`）。不上传用户数据、不含账号与遥测；离线环境下自动回退系统 SAPI。
+
+### 快捷键
+
+默认 `Ctrl+Alt` 组合：`U` 不认识、`K` 认识、`F` 模糊、`C` 取词、`Q` 退出；可在设置中切换为 `Ctrl+Alt+Shift+…` 或 `F6–F10` 方案以避开冲突。
+
+### 资源红线
+
+空闲工作集 ≤ 40 MB（目标 30 MB）、空闲 CPU ≤ 0.3%、启动 ≤ 1.5 s；实机空闲工作集约 16–20 MB。不引入 GUI 框架、WebView、异步运行时或网络库。
+
+## 技术架构
+
+纯 Rust + Win32 API + GDI 双缓冲自绘，无运行时外部 GUI 依赖；工作区为四个 crate：
+
+| Crate | 职责 |
+|---|---|
+| `crates/core` | 纯逻辑：SM-2 调度、当日队列生成；无平台依赖，含单元测试 |
+| `crates/store` | 本地存储：SQLite schema、词条、学习状态、作答事件、统计查询 |
+| `crates/importer` | 构建期工具：ECDICT CSV 与 Tatoeba 句对 → 内容数据库（不随产品运行） |
+| `crates/app` | Windows 外壳：分层窗口、DPI 与 GDI 绘制、热键、取词、音频播放 |
+
+内容库由构建期工具从原始数据源生成；原始词库数据、运行时数据库与用户学习记录均不随本仓库分发。
+
+## 构建与验证
+
+需要 Windows 11 x64 与 Rust 工具链：
+
+```powershell
+cargo build --release --workspace
+powershell -ExecutionPolicy Bypass -File .\scripts\verify.ps1
+.\target\release\deskwords-app.exe
+```
+
+`verify.ps1` 依次执行 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 release 构建。
+
+## 许可与署名
+
+代码采用 [MIT License](LICENSE)。内置数据来源与署名要求见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：
+
+- ECDICT 词库与词根（MIT）
+- Tatoeba 例句（CC BY 2.0 FR）
+- 有道词典真人发音（按需缓存与播放，不随应用分发音频文件）
+- Windows SAPI（系统组件）
+
+分发本应用时须保留 `THIRD_PARTY_NOTICES.md`。
