@@ -4,7 +4,7 @@
 
 Windows 11 桌面常驻背单词卡片。Rust + Win32 GDI 自绘，绿色便携、本地 SQLite 存储，以「环境触发式微学习」为定位：回到桌面时扫一眼卡片，按需单击展开深潜，不打断工作流。
 
-图标为深蓝底、奶油白衬线 `A` 与暖铜下划线，构建时经 `crates/app/build.rs` 以 Windows SDK `rc.exe` 嵌入 `DeskWords.exe`（含产品名与版本信息）。
+图标为深蓝底、奶油白衬线 `A` 与暖铜下划线，四角透明；由 `scripts/make_icon.ps1`（GDI+ 预缩放 + `scripts/make_icon.py` 圆角 alpha）从 2048 px 母版生成 9 档 ICO，构建时经 `crates/app/build.rs` 以 Windows SDK `rc.exe` 嵌入 `DeskWords.exe`（含产品名与版本信息）。
 
 ## 核心特性
 

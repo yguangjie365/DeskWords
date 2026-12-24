@@ -1,139 +1,61 @@
-# 从 1024/2048 母版 PNG 生成多尺寸 Windows 图标 assets\DeskWords.ico。
+# 从 2048 px 母版 PNG 生成多尺寸 Windows 图标 crates\app\assets\DeskWords.ico。
 # 用法：powershell -ExecutionPolicy Bypass -File .\scripts\make_icon.ps1
-# 说明：母版若为不透明白底（AI 生成），会按检测到的圆角半径裁出透明圆角；
-#       若母版已带透明圆角，则直接使用。
+#
+# 分工：
+#   * GDI+ 负责 PNG 解码与高质量预缩放到 512（比纯脚本解码快得多）；
+#   * scripts\make_icon.py 负责“白底反解 alpha + 圆角抗锯齿遮罩 + 各尺寸降采样 + 写 ICO”。
+# 母版四角是白色不透明（AI 生成），因此不能直接缩放，否则会得到带白角的图标；
+# 旧版按行首像素猜半径的做法会被噪点干扰，已改为固定比例 + 逐像素圆角覆盖度。
 
 param(
-    [string]$Source = "crates\app\assets\DeskWords-icon.png",
+    [string]$Source = "docs\design\icon-master.png",
     [string]$Output = "crates\app\assets\DeskWords.ico",
-    [int[]]$Sizes = @(16, 20, 24, 32, 40, 48, 64, 128, 256)
+    [string]$Preview = "crates\app\assets\DeskWords-icon.png",
+    [int]$Working = 512,
+    [double]$RadiusRatio = 0.195
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $sourcePath = Join-Path $root $Source
 $outputPath = Join-Path $root $Output
+$previewPath = Join-Path $root $Preview
 if (-not (Test-Path $sourcePath)) { throw "icon source not found: $sourcePath" }
 
-$src = [System.Drawing.Bitmap]::FromFile($sourcePath)
+$temp = Join-Path ([System.IO.Path]::GetTempPath()) ("deskwords-icon-" + [guid]::NewGuid().ToString("N") + ".bgra")
+$python = if ($env:DESKWORDS_PYTHON) { $env:DESKWORDS_PYTHON } else { "python" }
+
 try {
-    $w = $src.Width
-    $h = $src.Height
-    if ($w -ne $h) { throw "icon source must be square: ${w}x${h}" }
+    $src = [System.Drawing.Bitmap]::FromFile($sourcePath)
+    try {
+        if ($src.Width -ne $src.Height) { throw "icon source must be square: $($src.Width)x$($src.Height)" }
+        $bmp = New-Object System.Drawing.Bitmap($Working, $Working, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.Clear([System.Drawing.Color]::White)
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+        $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+        $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+        $g.DrawImage($src, 0, 0, $Working, $Working)
+        $g.Dispose()
 
-    # 母版：若四角已透明则直接缩放；否则按白色背景检测圆角半径并裁剪。
-    $corner = $src.GetPixel(0, 0)
-    $masterSize = [Math]::Min(1024, $w)
-    $master = New-Object System.Drawing.Bitmap($masterSize, $masterSize, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-    $g = [System.Drawing.Graphics]::FromImage($master)
-    $g.Clear([System.Drawing.Color]::Transparent)
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-    $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
-
-    if ($corner.A -lt 8) {
-        $g.DrawImage($src, 0, 0, $masterSize, $masterSize)
-    } else {
-        $radius = 0
-        for ($x = 0; $x -lt $w; $x++) {
-            $c = $src.GetPixel($x, 0)
-            if ($c.R -lt 245 -or $c.G -lt 245 -or $c.B -lt 245) { $radius = $x; break }
-        }
-        if ($radius -le 0) { $radius = [int]($w * 0.20) }
-        # 略微向内收 2%，确保圆角外不残留白边
-        $scaled = [int]([Math]::Round($radius * $masterSize / $w - $masterSize * 0.02))
-        if ($scaled -lt 1) { $scaled = 1 }
-
-        $path = New-Object System.Drawing.Drawing2D.GraphicsPath
-        $d = $scaled * 2
-        $path.AddArc(0, 0, $d, $d, 180, 90)
-        $path.AddArc($masterSize - $d, 0, $d, $d, 270, 90)
-        $path.AddArc($masterSize - $d, $masterSize - $d, $d, $d, 0, 90)
-        $path.AddArc(0, $masterSize - $d, $d, $d, 90, 90)
-        $path.CloseFigure()
-        $g.SetClip($path)
-        $g.DrawImage($src, 0, 0, $masterSize, $masterSize)
-        $path.Dispose()
-    }
-    $g.Dispose()
-
-    # 生成各尺寸 32bpp DIB（BMP）条目，兼容性优于 PNG 压缩条目。
-    $dibs = @()
-    foreach ($size in $Sizes) {
-        $bmp = New-Object System.Drawing.Bitmap($size, $size, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-        $bg = [System.Drawing.Graphics]::FromImage($bmp)
-        $bg.Clear([System.Drawing.Color]::Transparent)
-        $bg.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-        $bg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-        $bg.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-        $bg.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
-        $bg.DrawImage($master, 0, 0, $size, $size)
-        $bg.Dispose()
-
-        $maskRow = [int]([Math]::Ceiling($size / 32.0) * 4)
-        $xorSize = $size * $size * 4
-        $maskSize = $maskRow * $size
-        $ms = New-Object System.IO.MemoryStream
-        $bw = New-Object System.IO.BinaryWriter($ms)
-        # BITMAPINFOHEADER
-        $bw.Write([int]40)
-        $bw.Write([int]$size)
-        $bw.Write([int]($size * 2))
-        $bw.Write([int16]1)
-        $bw.Write([int16]32)
-        $bw.Write([int]0)
-        $bw.Write([int]($xorSize + $maskSize))
-        $bw.Write([int]0)
-        $bw.Write([int]0)
-        $bw.Write([int]0)
-        $bw.Write([int]0)
-        for ($y = $size - 1; $y -ge 0; $y--) {
-            for ($x = 0; $x -lt $size; $x++) {
-                $c = $bmp.GetPixel($x, $y)
-                $bw.Write([byte]$c.B)
-                $bw.Write([byte]$c.G)
-                $bw.Write([byte]$c.R)
-                $bw.Write([byte]$c.A)
-            }
-        }
-        # AND 掩码全 0：透明度由 32bpp alpha 通道承担
-        $bw.Write((New-Object byte[] $maskSize))
-        $bw.Flush()
-        $dibs += ,($ms.ToArray())
-        $bw.Dispose()
-        $ms.Dispose()
+        $rect = New-Object System.Drawing.Rectangle(0, 0, $Working, $Working)
+        $data = $bmp.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $bytes = New-Object byte[] ($data.Stride * $Working)
+        [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $bytes, 0, $bytes.Length)
+        $bmp.UnlockBits($data)
         $bmp.Dispose()
+        [System.IO.File]::WriteAllBytes($temp, $bytes)
+    } finally {
+        $src.Dispose()
     }
 
-    $count = $dibs.Count
-    $stream = New-Object System.IO.MemoryStream
-    $writer = New-Object System.IO.BinaryWriter($stream)
-    $writer.Write([int16]0)
-    $writer.Write([int16]1)
-    $writer.Write([int16]$count)
-    $offset = 6 + 16 * $count
-    foreach ($index in 0..($count - 1)) {
-        $size = $Sizes[$index]
-        $dib = $dibs[$index]
-        $dim = if ($size -ge 256) { 0 } else { $size }
-        $writer.Write([byte]$dim)
-        $writer.Write([byte]$dim)
-        $writer.Write([byte]0)
-        $writer.Write([byte]0)
-        $writer.Write([int16]1)
-        $writer.Write([int16]32)
-        $writer.Write([int]$dib.Length)
-        $writer.Write([int]$offset)
-        $offset += $dib.Length
-    }
-    foreach ($dib in $dibs) { $writer.Write($dib) }
-    $writer.Flush()
-    [System.IO.File]::WriteAllBytes($outputPath, $stream.ToArray())
-    $writer.Dispose()
-    $stream.Dispose()
-    $master.Dispose()
-    Write-Output ("wrote {0} ({1} sizes, {2:N0} bytes)" -f $outputPath, $count, (Get-Item $outputPath).Length)
+    & $python (Join-Path $root "scripts\make_icon.py") --raw $temp --size $Working --output $outputPath --preview $previewPath --radius-ratio $RadiusRatio
+    if ($LASTEXITCODE -ne 0) { throw "make_icon.py failed with exit code $LASTEXITCODE" }
+
+    $ico = New-Object System.Drawing.Icon($outputPath)
+    Write-Output ("verify: default icon {0}x{1}" -f $ico.Width, $ico.Height)
+    $ico.Dispose()
 } finally {
-    $src.Dispose()
+    if (Test-Path $temp) { Remove-Item $temp -Force }
 }
