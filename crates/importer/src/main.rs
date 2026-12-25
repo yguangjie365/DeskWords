@@ -11,7 +11,7 @@ use std::env;
 use std::error::Error;
 use std::path::PathBuf;
 
-use deskwords_store::{ImportEntry, RootEntry, Store};
+use deskwords_store::{ContentStore, ImportEntry, RootEntry};
 
 /// (ECDICT 标签, 词书 id, 显示名)
 const BOOKS: &[(&str, &str, &str)] = &[
@@ -101,12 +101,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         });
     }
 
-    let mut store = Store::open(&out_path)?;
+    let mut store = ContentStore::create(&out_path)?;
     store.import_entries(&entries)?;
 
     if let Some(roots_path) = roots_path {
         import_roots(&roots_path, &mut store)?;
     }
+    let content_version = store.refresh_meta()?;
+    println!("content version: {content_version}");
 
     println!(
         "imported {} entries -> {}",
@@ -121,7 +123,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn import_roots(path: &std::path::Path, store: &mut Store) -> Result<(), Box<dyn Error>> {
+fn import_roots(path: &std::path::Path, store: &mut ContentStore) -> Result<(), Box<dyn Error>> {
     let text = std::fs::read_to_string(path)?;
     let value: serde_json::Value = serde_json::from_str(&text)?;
     let object = value

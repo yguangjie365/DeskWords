@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""内容库验收脚本。
+"""内容库验收脚本（content.db，只读、不含用户进度）。
 
-检查 dist 种子库与运行库的结构、计数、引用完整性、例句繁转简结果，
-以及 app 取卡 SQL 是否可用。全部通过时退出码为 0。
+检查 dist 内容库与运行期内容库的结构、计数、引用完整性、例句繁转简结果，
+以及内容身份（content_id / content_version）。全部通过时退出码为 0。
 
 用法：
     python scripts/verify_content_db.py
-    python scripts/verify_content_db.py --seed dist/deskwords.db --runtime target/release/data/deskwords.db
-    python scripts/verify_content_db.py --seed dist/deskwords.db --skip-runtime   # 打包构建阶段
+    python scripts/verify_content_db.py --seed dist/content.db --runtime target/release/data/content.db
+    python scripts/verify_content_db.py --seed dist/content.db --skip-runtime   # 打包构建阶段
 """
 
 import argparse
@@ -25,10 +25,11 @@ EXPECTED_WORD_SENTENCES = 13077
 EXPECTED_WORDS_WITH_EXAMPLES = 6003
 
 SEED_TABLES = {
-    "word", "book", "word_book", "enabled_book", "root", "word_root",
-    "sentence", "word_sentence", "setting", "learning_state", "review_event",
+    "meta", "word", "book", "word_book", "root", "word_root",
+    "sentence", "word_sentence",
 }
-SEED_INDEXES = {"idx_state_due", "idx_event_day"}
+SEED_INDEXES = {"idx_word_book_book"}
+PROGRESS_TABLES = {"setting", "enabled_book", "custom_word", "learning_state", "review_event"}
 
 # 高频繁体字；转换后不应出现在任何中文例句中。
 COMMON_TRADITIONAL = set(
@@ -91,10 +92,12 @@ def test_schema(con, label):
     names = table_names(con)
     check(f"{label}: all tables present", SEED_TABLES <= names, sorted(SEED_TABLES - names))
     check(f"{label}: indexes present", SEED_INDEXES <= index_names(con), sorted(SEED_INDEXES - index_names(con)))
-    for table in ("learning_state", "review_event"):
-        cols = {row[1] for row in con.execute(f"pragma table_info({table})")}
-        required = {"started_day"} if table == "learning_state" else {"interval_days"}
-        check(f"{label}: {table} has migrated columns", required <= cols, sorted(required - cols))
+    leaked = names & PROGRESS_TABLES
+    check(f"{label}: no progress tables", leaked == set(), sorted(leaked))
+    identity = dict(con.execute("select key, value from meta"))
+    check(f"{label}: content_id", identity.get("content_id") == "ecdict", identity.get("content_id"))
+    version = identity.get("content_version") or ""
+    check(f"{label}: content_version", len(version) == 16 and all(c in "0123456789abcdef" for c in version), version)
 
 
 def test_core_counts(con, label):
@@ -130,8 +133,6 @@ def test_books(con, label):
 def test_seed_only(con):
     check("seed: word_book count", count(con, "word_book") == EXPECTED_WORD_BOOK, count(con, "word_book"))
     check("seed: no custom book", con.execute("select count(*) from book where id='custom'").fetchone()[0] == 0)
-    for table in ("learning_state", "review_event", "setting", "enabled_book"):
-        check(f"seed: {table} empty", count(con, table) == 0, count(con, table))
 
 
 def test_references(con, label):
@@ -214,25 +215,11 @@ def test_simplified(con, label):
 
 
 def test_app_query(con, label):
-    today = 20810
     row = con.execute(
-        """SELECT w.id, w.spelling, w.phonetic, w.translation
-           FROM word w
-           LEFT JOIN learning_state s ON s.word_id = w.id
-           WHERE (s.word_id IS NOT NULL AND s.due_day <= ?1)
-              OR (s.word_id IS NULL
-                  AND ?3 < ?2
-                  AND (NOT EXISTS(SELECT 1 FROM enabled_book)
-                       OR EXISTS(SELECT 1 FROM word_book wb
-                                 JOIN enabled_book eb ON eb.book_id = wb.book_id
-                                 WHERE wb.word_id = w.id)))
-           ORDER BY CASE WHEN s.word_id IS NULL THEN 1 ELSE 0 END,
-                    COALESCE(s.due_day, 0),
-                    w.id
-           LIMIT 1""",
-        (today, 20, 0),
+        """SELECT id, spelling, phonetic, translation, definition
+           FROM word ORDER BY id LIMIT 1"""
     ).fetchone()
-    check(f"{label}: next_card returns a word", row is not None)
+    check(f"{label}: content word lookup works", row is not None)
     if row is None:
         return
     details = con.execute(
@@ -246,7 +233,7 @@ def test_app_query(con, label):
 
 def test_seed_size(path):
     size = os.path.getsize(path)
-    check("seed: size between 5.5 and 5.9 MiB", 5.5 <= size / 1048576 <= 5.9, f"{size/1048576:.2f} MiB")
+    check("seed: size between 5.5 and 6.1 MiB", 5.5 <= size / 1048576 <= 6.1, f"{size/1048576:.2f} MiB")
 
 
 def test_no_journal(path):
@@ -286,8 +273,8 @@ def verify_runtime(path):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--seed", default="dist/deskwords.db")
-    parser.add_argument("--runtime", default="target/release/data/deskwords.db")
+    parser.add_argument("--seed", default="dist/content.db")
+    parser.add_argument("--runtime", default="target/release/data/content.db")
     parser.add_argument(
         "--skip-runtime",
         action="store_true",

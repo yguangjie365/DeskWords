@@ -1,6 +1,6 @@
 ﻿# 资源占用与启动时间测量。
 # 用法：powershell -ExecutionPolicy Bypass -File .\scripts\measure.ps1
-# 会在临时目录复制一份干净的便携版（不含备份与旧日志）后启动，避免污染现有数据。
+# 会在临时目录复制一份干净的便携版（只带内容库，不含进度/备份/日志）后启动，避免污染现有数据。
 
 param(
     [string]$Exe = "dist\DeskWords-portable\DeskWords.exe",
@@ -10,15 +10,15 @@ param(
 $ErrorActionPreference = "Stop"
 $exePath = (Resolve-Path $Exe).Path
 $src = Split-Path -Parent $exePath
-$seed = Join-Path $src "data\deskwords.db"
+$seed = Join-Path $src "data\content.db"
 if (-not (Test-Path $seed)) {
-    throw "seed database not found: $seed"
+    throw "content database not found: $seed"
 }
 
 $tmp = Join-Path $env:TEMP ("DeskWords-measure-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path (Join-Path $tmp "data") -Force | Out-Null
 Copy-Item $exePath (Join-Path $tmp "DeskWords.exe")
-Copy-Item $seed (Join-Path $tmp "data\deskwords.db")
+Copy-Item $seed (Join-Path $tmp "data\content.db")
 
 $app = Join-Path $tmp "DeskWords.exe"
 $log = Join-Path $tmp "app.log"
@@ -32,8 +32,13 @@ try {
     while ($total.Elapsed.TotalSeconds -lt 10) {
         Start-Sleep -Milliseconds 20
         if (Test-Path $log) {
-            $lines = Get-Content $log -ErrorAction SilentlyContinue
-            if ($lines -contains "[init] window shown") {
+            # 直接读文本，避免 Get-Content 在 20ms 轮询中的固定开销放大启动测量。
+            try {
+                $text = [System.IO.File]::ReadAllText($log)
+            } catch {
+                $text = ""
+            }
+            if ($text.Contains("[init] window shown")) {
                 $startupMs = $total.Elapsed.TotalMilliseconds
                 break
             }

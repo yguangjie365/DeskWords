@@ -15,7 +15,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use bzip2::read::BzDecoder;
-use deskwords_store::Store;
+use deskwords_store::ContentStore;
 
 const MAX_WORDS_PER_ENTRY: usize = 3;
 const MAX_CANDIDATES_PER_WORD: usize = 40;
@@ -71,7 +71,7 @@ fn tokens(text: &str) -> Vec<String> {
 fn main() -> Result<(), Box<dyn Error>> {
     let args = parse_args()?;
 
-    let mut store = Store::open(&args.db)?;
+    let mut store = ContentStore::create(&args.db)?;
     let vocabulary: HashMap<String, i64> = store
         .all_words()?
         .into_iter()
@@ -179,6 +179,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let words_with_examples = used_per_word.len();
     store.import_sentences(&rows)?;
+    let content_version = store.refresh_meta()?;
+    println!("content version: {content_version}");
     println!(
         "imported {} sentences, {} words now have examples",
         rows.len(),

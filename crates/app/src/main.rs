@@ -14,7 +14,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use deskwords_core::Grade;
-use deskwords_store::{verify_database_file, CardDetails, SettingsUpdate, Stats, Store, WordCard};
+use deskwords_store::{
+    extract_legacy_progress, is_legacy_database, migrate_legacy_database, verify_progress_file,
+    CardDetails, ContentStore, SettingsUpdate, Stats, Store, WordCard,
+};
 use windows::core::HSTRING;
 use windows::Win32::Media::Speech::{ISpVoice, SpVoice};
 use windows::Win32::System::Com::{
@@ -180,11 +183,11 @@ struct Ui {
     daily_done: i64,
     daily_limit: i64,
     streak: i64,
-    last_answer: Option<(i64, i64)>,
+    last_answer: Option<(String, i64)>,
     /// 当日会话队列（word id），与跨天 SM-2 解耦。
-    queue: VecDeque<i64>,
+    queue: VecDeque<String>,
     /// 已按「模糊」巩固过的词，单日最多一次。
-    reinforced: Vec<i64>,
+    reinforced: Vec<String>,
     queue_day: i64,
 }
 
@@ -834,7 +837,14 @@ fn open_store() -> Option<Store> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?.join("data");
     std::fs::create_dir_all(&dir).ok()?;
-    let mut store = match Store::open(&dir.join("deskwords.db")) {
+    let progress = dir.join("deskwords.db");
+    let content = dir.join("content.db");
+    let legacy_backup = dir.join("deskwords.legacy.db");
+    if let Err(err) = ensure_database_layout(&dir, &progress, &content, &legacy_backup) {
+        log(&format!("[db] layout failed: {err}"));
+        return None;
+    }
+    let mut store = match Store::open(&progress, &content) {
         Ok(store) => store,
         Err(err) => {
             // 包括来自更新版本的数据库被拒绝打开（DW-020），保留日志便于定位。
@@ -843,14 +853,112 @@ fn open_store() -> Option<Store> {
         }
     };
     if store.word_count().unwrap_or(0) == 0 {
-        if let Err(err) = store.seed(SAMPLE_WORDS) {
-            log(&format!("[db] seed failed: {err}"));
-        }
+        log("[db] content database is empty");
+        return None;
     }
     if let Err(err) = store.ensure_enabled_books() {
         log(&format!("[db] ensure_enabled_books failed: {err}"));
     }
     Some(store)
+}
+
+fn content_identity_on_disk(content: &std::path::Path) -> Option<(String, String)> {
+    ContentStore::open_read_only(content).ok()?.identity().ok()
+}
+
+fn current_content_identity(dir: &std::path::Path) -> Option<(String, String)> {
+    if let Some(identity) = UI
+        .lock()
+        .unwrap()
+        .store
+        .as_ref()
+        .and_then(|store| store.content_identity().ok())
+    {
+        return Some(identity);
+    }
+    content_identity_on_disk(&dir.join("content.db"))
+}
+
+fn publish_part(part: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    if target.exists() {
+        std::fs::remove_file(target)
+            .map_err(|err| format!("remove {}: {err}", target.display()))?;
+    }
+    std::fs::rename(part, target)
+        .map_err(|err| format!("rename {} -> {}: {err}", part.display(), target.display()))
+}
+
+/// 保证 `content.db` + `deskwords.db` 双库就绪：
+/// - 旧版单库（内容与进度同文件）一次性拆分，原库先复制为 `deskwords.legacy.db`；
+/// - 缺少内容库且无进度时，用内置样例词引导开发环境（正式包始终携带 content.db）；
+/// - 其它“内容库或进度库单独缺失”的情况拒绝启动并保留日志，避免静默丢数据。
+fn ensure_database_layout(
+    dir: &std::path::Path,
+    progress: &std::path::Path,
+    content: &std::path::Path,
+    legacy_backup: &std::path::Path,
+) -> Result<(), String> {
+    if content.is_file() && progress.is_file() {
+        return Ok(());
+    }
+    let legacy_progress = progress.is_file() && is_legacy_database(progress);
+    let legacy_source = if legacy_progress {
+        Some(progress.to_path_buf())
+    } else if !progress.is_file() && legacy_backup.is_file() && is_legacy_database(legacy_backup) {
+        Some(legacy_backup.to_path_buf())
+    } else {
+        None
+    };
+    let pid = std::process::id();
+    if let Some(legacy) = legacy_source {
+        log(&format!(
+            "[db] splitting legacy database {}",
+            legacy.display()
+        ));
+        let progress_part = dir.join(format!("deskwords.progress-{pid}.part"));
+        let _ = std::fs::remove_file(&progress_part);
+        if content.is_file() {
+            let identity = content_identity_on_disk(content)
+                .ok_or_else(|| "content.db is not readable".to_string())?;
+            extract_legacy_progress(&legacy, &identity, &progress_part)
+                .map_err(|err| format!("extract legacy progress: {err}"))?;
+        } else {
+            let content_part = dir.join(format!("content-{pid}.part"));
+            let _ = std::fs::remove_file(&content_part);
+            migrate_legacy_database(&legacy, &content_part, &progress_part)
+                .map_err(|err| format!("split legacy database: {err}"))?;
+            publish_part(&content_part, content)?;
+        }
+        if legacy_progress {
+            std::fs::copy(progress, legacy_backup)
+                .map_err(|err| format!("keep legacy backup {}: {err}", legacy_backup.display()))?;
+            std::fs::remove_file(progress)
+                .map_err(|err| format!("remove legacy progress: {err}"))?;
+        }
+        publish_part(&progress_part, progress)?;
+        log("[db] legacy database split complete");
+        return Ok(());
+    }
+    if !content.is_file() {
+        if progress.is_file() {
+            return Err(format!(
+                "{} 存在但 {} 缺失；请从备份恢复或重新解压完整包",
+                progress.display(),
+                content.display()
+            ));
+        }
+        // 开发环境引导：正式便携包始终携带 content.db。
+        let mut bootstrap = ContentStore::create(content)
+            .map_err(|err| format!("create bootstrap content db: {err}"))?;
+        bootstrap
+            .seed(SAMPLE_WORDS)
+            .map_err(|err| format!("seed bootstrap content db: {err}"))?;
+        bootstrap
+            .refresh_meta()
+            .map_err(|err| format!("finalize bootstrap content db: {err}"))?;
+        log("[db] bootstrapped content.db from sample words");
+    }
+    Ok(())
 }
 
 fn data_dir() -> Option<std::path::PathBuf> {
@@ -860,7 +968,7 @@ fn data_dir() -> Option<std::path::PathBuf> {
 
 /// 把一个候选数据库文件校验通过后才发布为正式备份（DW-009）。
 fn backup_file_valid(path: &std::path::Path) -> bool {
-    path.is_file() && matches!(verify_database_file(path), Ok(true))
+    path.is_file() && matches!(verify_progress_file(path), Ok(true))
 }
 
 /// 用候选库文件替换正式数据库（DW-001 回滚路径）：
@@ -1172,7 +1280,7 @@ fn invalidate_session_queue(ui: &mut Ui) {
 /// 以原队列顺序过滤后，再把新允许的词补到队尾。
 fn reconcile_session_queue(ui: &mut Ui) {
     let today = today_days();
-    let fresh: VecDeque<i64> = ui
+    let fresh: VecDeque<String> = ui
         .store
         .as_ref()
         .and_then(|store| store.session_words(today).ok())
@@ -1186,20 +1294,20 @@ fn reconcile_session_queue(ui: &mut Ui) {
         ui.queue_day = today;
         return;
     }
-    let allowed: HashSet<i64> = fresh.iter().copied().collect();
-    let mut rebuilt: VecDeque<i64> = ui
+    let allowed: HashSet<String> = fresh.iter().cloned().collect();
+    let mut rebuilt: VecDeque<String> = ui
         .queue
         .iter()
-        .copied()
-        .filter(|id| allowed.contains(id))
+        .filter(|spelling| allowed.contains(*spelling))
+        .cloned()
         .collect();
-    let mut seen: HashSet<i64> = rebuilt.iter().copied().collect();
-    for id in fresh {
-        if seen.insert(id) {
-            rebuilt.push_back(id);
+    let mut seen: HashSet<String> = rebuilt.iter().cloned().collect();
+    for spelling in fresh {
+        if seen.insert(spelling.clone()) {
+            rebuilt.push_back(spelling);
         }
     }
-    ui.reinforced.retain(|id| rebuilt.contains(id));
+    ui.reinforced.retain(|spelling| rebuilt.contains(spelling));
     ui.queue = rebuilt;
 }
 
@@ -1232,7 +1340,7 @@ fn refresh(ui: &mut Ui) {
     ui.card = ui
         .queue
         .front()
-        .and_then(|id| store.and_then(|store| store.word_by_id(*id).ok().flatten()));
+        .and_then(|spelling| store.and_then(|store| store.find_word(spelling).ok().flatten()));
     ui.details = match (ui.card.as_ref(), ui.store.as_ref()) {
         (Some(card), Some(store)) => store.card_details(card.id).ok(),
         _ => None,
@@ -3147,12 +3255,11 @@ unsafe fn answer(hwnd: HWND, grade: Grade) {
     {
         let mut ui = UI.lock().unwrap();
         if let Some(card) = ui.card.clone() {
-            let duplicate =
-                matches!(ui.last_answer, Some((id, ts)) if id == card.id && now - ts < 1000);
+            let duplicate = matches!(&ui.last_answer, Some((spelling, ts)) if spelling == &card.spelling && now - ts < 1000);
             if !duplicate {
                 let today = today_days();
                 let saved = match ui.store.as_mut() {
-                    Some(store) => match store.answer(card.id, grade, today, now_secs()) {
+                    Some(store) => match store.answer(&card.spelling, grade, today, now_secs()) {
                         Ok(()) => true,
                         Err(err) => {
                             log(&format!("[db] answer failed: {err}"));
@@ -3174,19 +3281,19 @@ unsafe fn answer(hwnd: HWND, grade: Grade) {
                     Grade::Unknown => {
                         // 插回 4 个词之后，即第 3～5 个词再次出现
                         let at = ui.queue.len().min(4);
-                        ui.queue.insert(at, card.id);
+                        ui.queue.insert(at, card.spelling.clone());
                     }
                     Grade::Fuzzy => {
                         // 单日最多巩固 1 次，间隔 8 个词（不足则到队尾）
-                        if !ui.reinforced.contains(&card.id) {
-                            ui.reinforced.push(card.id);
+                        if !ui.reinforced.contains(&card.spelling) {
+                            ui.reinforced.push(card.spelling.clone());
                             let at = ui.queue.len().min(8);
-                            ui.queue.insert(at, card.id);
+                            ui.queue.insert(at, card.spelling.clone());
                         }
                     }
                     Grade::Know => {}
                 }
-                ui.last_answer = Some((card.id, now));
+                ui.last_answer = Some((card.spelling.clone(), now));
                 LAST_ANSWER_MS.store(now as usize, Ordering::SeqCst);
                 refresh(&mut ui);
             }
@@ -3886,9 +3993,6 @@ unsafe extern "system" fn settings_proc(
 }
 
 #[allow(clippy::too_many_arguments)]
-const CUSTOM_BOOK_ID: &str = "custom";
-const CUSTOM_BOOK_NAME: &str = "生词本";
-
 const WM_APP_CAPTURE_DONE: u32 = WM_APP + 1;
 
 enum CaptureOutcome {
@@ -3955,7 +4059,7 @@ unsafe fn add_lookup(hwnd: HWND) {
         log("[capture] add to custom book");
         let mut ui = UI.lock().unwrap();
         if let Some(store) = ui.store.as_mut() {
-            if let Err(err) = store.add_to_book(card.id, CUSTOM_BOOK_ID, CUSTOM_BOOK_NAME) {
+            if let Err(err) = store.add_to_custom_book(&card.spelling, today_days()) {
                 log(&format!("[capture] add to custom book failed: {err}"));
             }
         }
@@ -4756,8 +4860,10 @@ unsafe fn restore_backup(file_name: &str) -> bool {
         set_restore_error("备份文件不存在，现有数据未改动");
         return false;
     }
-    // 阶段 1：恢复前先验证待恢复备份的完整性与结构兼容性。
-    if !backup_file_valid(&source) {
+    // 阶段 1：验证备份。旧版整库备份（内容+进度）在恢复时按当前内容库转换。
+    let legacy_source =
+        !matches!(verify_progress_file(&source), Ok(true)) && is_legacy_database(&source);
+    if !legacy_source && !backup_file_valid(&source) {
         log("[restore] backup validation failed");
         set_restore_error("备份文件已损坏或与当前版本不兼容，现有数据未改动");
         return false;
@@ -4776,15 +4882,19 @@ unsafe fn restore_backup(file_name: &str) -> bool {
     }
     let database = dir.join("deskwords.db");
     let staging = dir.join(format!("deskwords.db.restore-{}", std::process::id()));
-    // 阶段 4–5：复制到临时文件并再次校验，失败不触碰正式库。
-    if std::fs::copy(&source, &staging).is_err() {
-        log("[restore] staging copy failed");
-        let _ = std::fs::remove_file(&staging);
-        set_restore_error("无法写入临时恢复文件，现有数据未改动");
-        return false;
-    }
-    if !backup_file_valid(&staging) {
-        log("[restore] staged database validation failed");
+    // 阶段 4–5：复制/转换到临时进度库并再次校验，失败不触碰正式库。
+    let staged = if legacy_source {
+        let Some(identity) = current_content_identity(&dir) else {
+            log("[restore] current content identity unavailable");
+            set_restore_error("无法读取当前内容库，现有数据未改动");
+            return false;
+        };
+        extract_legacy_progress(&source, &identity, &staging).is_ok()
+    } else {
+        std::fs::copy(&source, &staging).is_ok()
+    };
+    if !staged || !backup_file_valid(&staging) {
+        log("[restore] staged progress validation failed");
         let _ = std::fs::remove_file(&staging);
         set_restore_error("备份文件校验失败，现有数据未改动");
         return false;
@@ -4842,7 +4952,9 @@ unsafe fn restore_backup(file_name: &str) -> bool {
     drop(ui);
     refresh_card_window();
     clear_restore_error();
-    log(&format!("[restore] restored {file_name}"));
+    log(&format!(
+        "[restore] restored {file_name} (legacy={legacy_source})"
+    ));
     true
 }
 
@@ -6161,9 +6273,9 @@ mod tests {
             daily_done: 0,
             daily_limit: 20,
             streak: 0,
-            last_answer: Some((1, 12345)),
-            queue: VecDeque::from(vec![1, 2, 3]),
-            reinforced: vec![2],
+            last_answer: Some(("alpha".to_string(), 12345)),
+            queue: VecDeque::from(vec!["a".to_string(), "b".to_string()]),
+            reinforced: vec!["b".to_string()],
             queue_day: 20_000,
         };
         let old_day = ui.queue_day;
@@ -6174,7 +6286,7 @@ mod tests {
         assert_ne!(ui.queue_day, old_day);
     }
 
-    fn empty_ui_with(store: deskwords_store::Store, queue: Vec<i64>, queue_day: i64) -> Ui {
+    fn empty_ui_with(store: deskwords_store::Store, queue: Vec<String>, queue_day: i64) -> Ui {
         Ui {
             store: Some(store),
             card: None,
@@ -6229,30 +6341,31 @@ mod tests {
             ])
             .unwrap();
         let today = today_days();
-        let ids: Vec<i64> = (1..=7).collect();
+        let spellings: Vec<String> = ["a", "b", "c", "d", "e", "f", "g"]
+            .iter()
+            .map(|value| (*value).to_string())
+            .collect();
         // 第 1 张卡按“模糊”作答：due_day 回到今天，并已进入当日会话队列尾部
-        store
-            .answer(ids[0], Grade::Fuzzy, today, now_secs())
-            .unwrap();
-        let mut queue: VecDeque<i64> = ids.iter().copied().skip(1).collect();
-        queue.push_back(ids[0]);
+        store.answer("a", Grade::Fuzzy, today, now_secs()).unwrap();
+        let mut queue: VecDeque<String> = spellings.iter().skip(1).cloned().collect();
+        queue.push_back(spellings[0].clone());
         let mut ui = empty_ui_with(store, queue.into_iter().collect(), today);
-        ui.reinforced = vec![ids[0]];
+        ui.reinforced = vec![spellings[0].clone()];
 
         // 设置变更：每日新词额度 20 → 5
         ui.store.as_mut().unwrap().set_daily_new_limit(5).unwrap();
         reconcile_session_queue(&mut ui);
 
         // 已作答卡保持队尾重复位次，没有跳到队首
-        assert_eq!(ui.queue.front(), Some(&ids[1]));
-        assert_eq!(ui.queue.back(), Some(&ids[0]));
+        assert_eq!(ui.queue.front(), Some(&spellings[1]));
+        assert_eq!(ui.queue.back(), Some(&spellings[0]));
         // 单日巩固记录保留，不会再次触发“模糊”巩固
-        assert_eq!(ui.reinforced, vec![ids[0]]);
+        assert_eq!(ui.reinforced, vec![spellings[0].clone()]);
         // 新额度生效：今日已开始 1 个新词，剩余 4 个新词 + 1 张回炉卡
         assert_eq!(ui.queue.len(), 5);
         assert_eq!(
-            ui.queue.iter().copied().collect::<Vec<_>>(),
-            vec![2, 3, 4, 5, 1]
+            ui.queue.iter().cloned().collect::<Vec<_>>(),
+            vec!["b", "c", "d", "e", "a"]
         );
     }
 
@@ -6272,26 +6385,21 @@ mod tests {
             .collect();
         store.import_entries(&entries).unwrap();
         let today = today_days();
-        let all_ids: Vec<i64> = store.session_words(today).unwrap();
-        assert_eq!(all_ids.len(), 2);
+        let all_spellings: Vec<String> = store.session_words(today).unwrap();
+        assert_eq!(all_spellings.len(), 2);
 
-        let mut ui = empty_ui_with(store, all_ids.clone(), today);
+        let mut ui = empty_ui_with(store, all_spellings, today);
         // 只保留 cet6：队列里 cet4 的新词应被剔除，cet6 保留
-        let cet6 = ui
-            .store
-            .as_mut()
-            .unwrap()
-            .find_word("word-cet6")
-            .unwrap()
-            .unwrap()
-            .id;
         ui.store
             .as_mut()
             .unwrap()
             .set_enabled_books(&["cet6".to_string()])
             .unwrap();
         reconcile_session_queue(&mut ui);
-        assert_eq!(ui.queue.iter().copied().collect::<Vec<_>>(), vec![cet6]);
+        assert_eq!(
+            ui.queue.iter().cloned().collect::<Vec<_>>(),
+            vec!["word-cet6"]
+        );
     }
 
     #[test]
@@ -6300,39 +6408,44 @@ mod tests {
         fn temp(tag: &str) -> std::path::PathBuf {
             std::env::temp_dir().join(format!("deskwords-app-{tag}-{}.db", std::process::id()))
         }
+        let content = temp("content");
         let target = temp("target");
         let good = temp("good");
         let corrupt = temp("corrupt");
         let staging = temp("staging");
-        for path in [&target, &good, &corrupt, &staging] {
+        for path in [&content, &target, &good, &corrupt, &staging] {
             let _ = std::fs::remove_file(path);
         }
         {
-            let mut store = deskwords_store::Store::open(&target).unwrap();
-            store.seed(&[("alpha", "", "")]).unwrap();
+            let mut content_store = deskwords_store::ContentStore::create(&content).unwrap();
+            content_store.seed(&[("alpha", "", "")]).unwrap();
+            content_store.refresh_meta().unwrap();
         }
         {
-            let mut store = deskwords_store::Store::open(&good).unwrap();
-            store.seed(&[("beta", "", "")]).unwrap();
+            let store = deskwords_store::Store::open(&target, &content).unwrap();
+            store.set_setting("marker", "target").unwrap();
+        }
+        {
+            let store = deskwords_store::Store::open(&good, &content).unwrap();
+            store.set_setting("marker", "good").unwrap();
         }
         std::fs::write(&corrupt, b"not a database").unwrap();
 
         assert!(!replace_database_from(&target, &corrupt, &staging));
         {
-            let store = deskwords_store::Store::open(&target).unwrap();
-            assert!(store.find_word("alpha").unwrap().is_some());
-            assert!(store.find_word("beta").unwrap().is_none());
+            let store = deskwords_store::Store::open(&target, &content).unwrap();
+            assert_eq!(store.setting("marker").unwrap().as_deref(), Some("target"));
         }
 
         assert!(replace_database_from(&target, &good, &staging));
         {
-            let store = deskwords_store::Store::open(&target).unwrap();
-            assert!(store.find_word("beta").unwrap().is_some());
+            let store = deskwords_store::Store::open(&target, &content).unwrap();
+            assert_eq!(store.setting("marker").unwrap().as_deref(), Some("good"));
         }
         // 候选文件是复制而不是移动：回滚来源快照仍需存在
         assert!(good.is_file());
 
-        for path in [&target, &good, &corrupt, &staging] {
+        for path in [&content, &target, &good, &corrupt, &staging] {
             let _ = std::fs::remove_file(path);
         }
     }

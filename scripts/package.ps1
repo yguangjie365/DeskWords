@@ -41,8 +41,8 @@ try {
         & $python scripts\check_pe.py target\release\DeskWords.exe
     }
     Invoke-Step "verify content db" {
-        # 打包阶段只验证随包分发的种子库；运行库由应用首次启动生成，不能依赖开发机残留
-        & $python scripts\verify_content_db.py --seed dist\deskwords.db --skip-runtime
+        # 打包阶段只验证随包分发的只读内容库；进度库由应用首次启动生成
+        & $python scripts\verify_content_db.py --seed dist\content.db --skip-runtime
     }
 
     $out = Join-Path $root "dist\DeskWords-portable"
@@ -52,15 +52,15 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $out "data") | Out-Null
 
     Copy-Item "target\release\DeskWords.exe" (Join-Path $out "DeskWords.exe")
-    Copy-Item "dist\deskwords.db" (Join-Path $out "data\deskwords.db")
+    Copy-Item "dist\content.db" (Join-Path $out "data\content.db")
     Copy-Item "THIRD_PARTY_NOTICES.md" $out
 
     $readme = @"
 DeskWords 便携版 v$Version
 
 1. 解压后保持目录结构，双击 DeskWords.exe。
-2. 学习数据保存在 data\deskwords.db，备份在 data\backups。
-3. 迁移或备份时复制整个文件夹；不要单独替换 data\deskwords.db。
+2. data\content.db 是随包词库（只读），请勿修改；删除后应用无法启动。
+3. 学习进度与设置保存在 data\deskwords.db，备份在 data\backups；迁移或备份只需保留 deskwords.db 与 backups。
 4. 例句来自 Tatoeba（CC BY 2.0 FR），词库来自 ECDICT（MIT），详见 THIRD_PARTY_NOTICES.md。
 "@
     Set-Content -Encoding UTF8 -Path (Join-Path $out "README.txt") -Value $readme
